@@ -13,6 +13,11 @@ type Message struct {
 	Priority      int
 	Extras        []byte
 	Date          time.Time
+	// ExpiresAt is the server-side time at which the message expires.
+	// A nil value means the message is retained forever. Messages with an
+	// ExpiresAt not after the current server time are hidden from paginated
+	// reads and removed by the background cleanup.
+	ExpiresAt *time.Time `gorm:"index"`
 }
 
 // MessageExternal Model
@@ -63,6 +68,13 @@ type MessageExternal struct {
 	// required: true
 	// example: 2018-02-27T19:36:10.5045044+01:00
 	Date time.Time `json:"date"`
+	// The server time at which the message expires. When set, the message is
+	// hidden from message lists once this time is reached and is deleted by
+	// the background cleanup. When omitted (null) the message is kept forever.
+	//
+	// read only: true
+	// example: 2018-02-27T20:36:10.5045044+01:00
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 }
 
 // CreateMessage Model
@@ -89,6 +101,15 @@ type CreateMessage struct {
 	//
 	// example: 2
 	Priority *int `form:"priority" query:"priority" json:"priority"`
+	// The optional lifetime of the message in seconds. The message expires
+	// TTL seconds after it was received (using the server clock) and is then
+	// hidden from the user and application message lists and removed by the
+	// background cleanup. Omitting the field or sending 0 keeps the message
+	// forever. Negative values and values greater than MaxMessageTTLSeconds
+	// (30 days) are rejected with HTTP 400.
+	//
+	// example: 3600
+	TTL *int `form:"ttl" query:"ttl" json:"ttl"`
 	// The extra data sent along the message.
 	//
 	// The extra fields are stored in a key-value scheme. Only accepted in CreateMessage requests with application/json content-type.
@@ -100,3 +121,7 @@ type CreateMessage struct {
 	// example: {"home::appliances::thermostat::change_temperature":{"temperature":23},"home::appliances::lighting::on":{"brightness":15}}
 	Extras map[string]any `form:"-" query:"-" json:"extras,omitempty"`
 }
+
+// MaxMessageTTLSeconds is the maximum accepted message lifetime in seconds
+// (30 days). Longer lifetimes are rejected when creating a message.
+const MaxMessageTTLSeconds = 30 * 24 * 60 * 60

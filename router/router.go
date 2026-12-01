@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/gotify/server/v3/api"
 	"github.com/gotify/server/v3/api/stream"
 	"github.com/gotify/server/v3/auth"
+	"github.com/gotify/server/v3/cleanup"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/database"
 	"github.com/gotify/server/v3/docs"
@@ -91,6 +93,13 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 			}
 		}
 	}()
+
+	// Background removal of messages that reached their optional TTL. The
+	// worker retries failed passes and only deletes rows matching the expiry
+	// predicate, so it never touches permanent or non-expired messages.
+	cleanupCtx, cancelMessageCleanup := context.WithCancel(context.Background())
+	messageCleaner := cleanup.NewMessageCleaner(db)
+	go messageCleaner.Run(cleanupCtx, cleanup.DefaultMessageCleanupInterval)
 	authentication := auth.Auth{
 		DB:               db,
 		SecureCookie:     conf.Server.SecureCookie,
@@ -269,7 +278,10 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		authAdmin.GET("/:id", userHandler.GetUserByID)
 		authAdmin.POST("/:id", userHandler.UpdateUserByID)
 	}
-	return g, streamHandler.Close
+	return g, func() {
+		cancelMessageCleanup()
+		streamHandler.Close()
+	}
 }
 
 var tokenRegexp = regexp.MustCompile("token=[^&]+")

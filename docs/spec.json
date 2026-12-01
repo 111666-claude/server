@@ -2799,6 +2799,13 @@
           "type": "string",
           "x-go-name": "Title",
           "example": "Backup"
+        },
+        "ttl": {
+          "description": "The optional lifetime of the message in seconds. The message expires\nTTL seconds after it was received (using the server clock) and is then\nhidden from the user and application message lists and removed by the\nbackground cleanup. Omitting the field or sending 0 keeps the message\nforever. Negative values and values greater than MaxMessageTTLSeconds\n(30 days) are rejected with HTTP 400.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "TTL",
+          "example": 3600
         }
       },
       "x-go-package": "github.com/gotify/server/v3/model"
@@ -3041,6 +3048,14 @@
           "x-go-name": "Date",
           "readOnly": true,
           "example": "2018-02-27T19:36:10.5045044+01:00"
+        },
+        "expiresAt": {
+          "description": "The server time at which the message expires. When set, the message is\nhidden from message lists once this time is reached and is deleted by\nthe background cleanup. When omitted (null) the message is kept forever.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ExpiresAt",
+          "readOnly": true,
+          "example": "2018-02-27T20:36:10.5045044+01:00"
         },
         "extras": {
           "description": "The extra data sent along the message.\n\nThe extra fields are stored in a key-value scheme. Only accepted in CreateMessage requests with application/json content-type.\n\nThe keys should be in the following format: \u0026lt;top-namespace\u0026gt;::[\u0026lt;sub-namespace\u0026gt;::]\u0026lt;action\u0026gt;\n\nThese namespaces are reserved and might be used in the official clients: gotify android ios web server client. Do not use them for other purposes.",

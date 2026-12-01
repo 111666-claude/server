@@ -83,7 +83,7 @@ func (a *MCPAPI) sendMessage(app *model.Application, in SendMessageInput) (*mcp.
 		Priority: in.Priority,
 		Extras:   mcpExtras(in),
 	}
-	created, err := a.messages.createMessage(app, msg)
+	created, err := a.messages.createMessage(app, msg, 0)
 	if err != nil {
 		log.Error().Err(err).Uint("app_id", app.ID).Msg("MCP: could not create message")
 		return nil, nil, errors.New("failed to send message")

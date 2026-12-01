@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -27,6 +28,23 @@ type MessageDatabase interface {
 }
 
 var timeNow = time.Now
+
+// validateMessageTTL validates the optional message lifetime given in seconds.
+// A nil pointer or zero means the message is retained permanently. Negative
+// durations and durations above model.MaxMessageTTLSeconds are rejected.
+// The returned duration is zero for permanent messages.
+func validateMessageTTL(ttl *int) (time.Duration, error) {
+	if ttl == nil || *ttl == 0 {
+		return 0, nil
+	}
+	if *ttl < 0 {
+		return 0, errors.New("ttl must be a non-negative number of seconds")
+	}
+	if *ttl > model.MaxMessageTTLSeconds {
+		return 0, fmt.Errorf("ttl must not exceed %d seconds (%d days)", model.MaxMessageTTLSeconds, model.MaxMessageTTLSeconds/(24*60*60))
+	}
+	return time.Duration(*ttl) * time.Second, nil
+}
 
 // Notifier notifies when a new message was created.
 type Notifier interface {
@@ -366,6 +384,12 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 		return
 	}
 
+	ttl, err := validateMessageTTL(message.TTL)
+	if err != nil {
+		ctx.AbortWithError(400, err)
+		return
+	}
+
 	app := auth.GetApplication(ctx)
 	if app == nil {
 		if message.ApplicationID == 0 {
@@ -383,7 +407,7 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 		app = fetchedApp
 	}
 
-	created, err := a.createMessage(app, &message)
+	created, err := a.createMessage(app, &message, ttl)
 	if success := successOrAbort(ctx, 500, err); !success {
 		return
 	}
@@ -391,7 +415,7 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 }
 
 // createMessage fills in defaults from the application, stores the message and notifies the user.
-func (a *MessageAPI) createMessage(app *model.Application, message *model.CreateMessage) (*model.MessageExternal, error) {
+func (a *MessageAPI) createMessage(app *model.Application, message *model.CreateMessage, ttl time.Duration) (*model.MessageExternal, error) {
 	message.ApplicationID = app.ID
 	if strings.TrimSpace(message.Title) == "" {
 		message.Title = app.Name
@@ -401,7 +425,7 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 		message.Priority = &app.DefaultPriority
 	}
 
-	msgInternal := toInternalMessage(message)
+	msgInternal := toInternalMessage(message, ttl)
 	if err := a.DB.CreateMessage(msgInternal); err != nil {
 		return nil, err
 	}
@@ -409,7 +433,7 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 	return toExternalMessage(msgInternal), nil
 }
 
-func toInternalMessage(msg *model.CreateMessage) *model.Message {
+func toInternalMessage(msg *model.CreateMessage, ttl time.Duration) *model.Message {
 	res := &model.Message{
 		ApplicationID: msg.ApplicationID,
 		Message:       msg.Message,
@@ -418,6 +442,13 @@ func toInternalMessage(msg *model.CreateMessage) *model.Message {
 	}
 	if msg.Priority != nil {
 		res.Priority = *msg.Priority
+	}
+
+	if ttl > 0 {
+		// Derive the deadline from the same server clock instant as Date so
+		// the expiry boundary is based on the server time of receipt.
+		expiresAt := res.Date.Add(ttl)
+		res.ExpiresAt = &expiresAt
 	}
 
 	if msg.Extras != nil {
@@ -434,6 +465,7 @@ func toExternalMessage(msg *model.Message) *model.MessageExternal {
 		Title:         msg.Title,
 		Priority:      &msg.Priority,
 		Date:          msg.Date,
+		ExpiresAt:     msg.ExpiresAt,
 	}
 	if len(msg.Extras) != 0 {
 		res.Extras = make(map[string]any)
