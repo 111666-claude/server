@@ -20,6 +20,7 @@ import (
 	gerror "github.com/gotify/server/v3/error"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/plugin"
+	"github.com/gotify/server/v3/ratelimit"
 	"github.com/gotify/server/v3/ui"
 	"github.com/rs/zerolog/log"
 )
@@ -97,7 +98,12 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		LocalAuthEnabled: conf.LocalAuthEnabled,
 		CrossOrigin:      http.NewCrossOriginProtection(),
 	}
-	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db}
+	messageLimiter := ratelimit.New(
+		conf.MessageRateLimit.PerApp,
+		time.Duration(conf.MessageRateLimit.WindowSeconds)*time.Second,
+		time.Now,
+	)
+	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db, RateLimiter: messageLimiter}
 	healthHandler := api.HealthAPI{DB: db}
 	clientHandler := api.ClientAPI{
 		DB:            db,
@@ -270,7 +276,10 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		authAdmin.GET("/:id", userHandler.GetUserByID)
 		authAdmin.POST("/:id", userHandler.UpdateUserByID)
 	}
-	return g, streamHandler.Close
+	return g, func() {
+		messageLimiter.Close()
+		streamHandler.Close()
+	}
 }
 
 var tokenRegexp = regexp.MustCompile("token=[^&]+")

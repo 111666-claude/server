@@ -25,6 +25,8 @@ const (
 	EnvServerTrustedProxies             = "GOTIFY_SERVER_TRUSTEDPROXIES"
 	EnvServerSecureCookie               = "GOTIFY_SERVER_SECURECOOKIE"
 	EnvServerMaxBodyBytes               = "GOTIFY_SERVER_MAX_BODY_BYTES"
+	EnvMessageRateLimitPerApp           = "GOTIFY_MESSAGE_RATELIMIT_PERAPP"
+	EnvMessageRateLimitWindowSeconds    = "GOTIFY_MESSAGE_RATELIMIT_WINDOWSECONDS"
 	EnvDatabaseDialect                  = "GOTIFY_DATABASE_DIALECT"
 	EnvDatabaseConnection               = "GOTIFY_DATABASE_CONNECTION"
 	EnvDefaultUserName                  = "GOTIFY_DEFAULTUSER_NAME"

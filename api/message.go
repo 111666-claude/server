@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +29,26 @@ type MessageDatabase interface {
 
 var timeNow = time.Now
 
+// MessageRateLimiter limits message creation per application. It is satisfied
+// by ratelimit.Limiter; the interface keeps the api package testable without a
+// concrete limiter.
+type MessageRateLimiter interface {
+	// Allow reports whether the application may create another message now.
+	// On rejection retryAfter hints when the oldest counted message leaves
+	// the window.
+	Allow(applicationID uint) (allowed bool, retryAfter time.Duration)
+}
+
+// ErrRateLimited is returned when an application exceeds its message creation
+// quota. It carries a retry hint used for the Retry-After response header.
+type ErrRateLimited struct {
+	RetryAfter time.Duration
+}
+
+func (e *ErrRateLimited) Error() string {
+	return "rate limit exceeded: too many messages for this application, retry later"
+}
+
 // Notifier notifies when a new message was created.
 type Notifier interface {
 	Notify(userID uint, message *model.MessageExternal)
@@ -35,8 +56,9 @@ type Notifier interface {
 
 // The MessageAPI provides handlers for managing messages.
 type MessageAPI struct {
-	DB       MessageDatabase
-	Notifier Notifier
+	DB          MessageDatabase
+	Notifier    Notifier
+	RateLimiter MessageRateLimiter
 }
 
 type pagingParams struct {
@@ -360,6 +382,14 @@ func (a *MessageAPI) DeleteMessage(ctx *gin.Context) {
 //	    description: Forbidden
 //	    schema:
 //	        $ref: "#/definitions/Error"
+//	  429:
+//	    description: Too Many Requests - the per-application message rate limit was exceeded. The message was not stored. The Retry-After header indicates how many seconds to wait before retrying.
+//	    headers:
+//	      Retry-After:
+//	        type: integer
+//	        description: Number of seconds until the rate limit window frees a slot.
+//	    schema:
+//	        $ref: "#/definitions/Error"
 func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 	message := model.CreateMessage{}
 	if err := ctx.Bind(&message); err != nil {
@@ -384,7 +414,20 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 	}
 
 	created, err := a.createMessage(app, &message)
-	if success := successOrAbort(ctx, 500, err); !success {
+	if err != nil {
+		var rateLimited *ErrRateLimited
+		if errors.As(err, &rateLimited) {
+			// Retry-After is defined in seconds; round up so clients never
+			// retry before a slot is actually free.
+			retryAfter := int((rateLimited.RetryAfter + time.Second - 1) / time.Second)
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			ctx.Header("Retry-After", strconv.Itoa(retryAfter))
+			ctx.AbortWithError(http.StatusTooManyRequests, err)
+			return
+		}
+		successOrAbort(ctx, 500, err)
 		return
 	}
 	ctx.JSON(200, created)
@@ -392,6 +435,15 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 
 // createMessage fills in defaults from the application, stores the message and notifies the user.
 func (a *MessageAPI) createMessage(app *model.Application, message *model.CreateMessage) (*model.MessageExternal, error) {
+	if a.RateLimiter != nil {
+		// Count only after authentication succeeded and the target application
+		// was resolved: unauthenticated or malformed requests never consume
+		// quota, and the limit is scoped to the target application.
+		if allowed, retryAfter := a.RateLimiter.Allow(app.ID); !allowed {
+			return nil, &ErrRateLimited{RetryAfter: retryAfter}
+		}
+	}
+
 	message.ApplicationID = app.ID
 	if strings.TrimSpace(message.Title) == "" {
 		message.Title = app.Name

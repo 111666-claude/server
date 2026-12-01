@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gotify/server/v3/config"
@@ -456,6 +457,145 @@ func (s *IntegrationSuite) newRequest(method, url, body string) *http.Request {
 	req.Header.Add("Content-Type", "application/json")
 	assert.Nil(s.T(), err)
 	return req
+}
+
+func newRateLimitedServer(t *testing.T, perApp, windowSeconds int) (*httptest.Server, *testdb.Database, func()) {
+	mode.Set(mode.TestDev)
+	db := testdb.NewDBWithDefaultUser(t)
+	conf := &config.Configuration{
+		Server:           config.Server{MaxBodyBytes: 1024},
+		PassStrength:     5,
+		LocalAuthEnabled: true,
+		OIDC:             config.OIDC{IDPName: "Company XYZ SSO"},
+		MessageRateLimit: config.MessageRateLimit{PerApp: perApp, WindowSeconds: windowSeconds},
+	}
+	g, closable := Create(
+		db.GormDatabase,
+		&model.VersionInfo{Version: "1.0.0", BuildDate: "2018-02-20-17:30:47", Commit: "asdasds"},
+		conf,
+	)
+	server := httptest.NewServer(g)
+	return server, db, func() {
+		closable()
+		db.Close()
+		server.Close()
+	}
+}
+
+func postMessageWithToken(t *testing.T, server *httptest.Server, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest("POST", server.URL+"/message", strings.NewReader(`{"message": "hello"}`))
+	assert.Nil(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Gotify-Key", token)
+	res, err := client.Do(req)
+	assert.Nil(t, err)
+	return res
+}
+
+func TestPerAppMessageRateLimit(t *testing.T) {
+	const windowSeconds = 60
+	server, db, closeServer := newRateLimitedServer(t, 2, windowSeconds)
+	defer closeServer()
+
+	// Two applications, each with its own independent quota.
+	db.AdminUser(1).AppWithToken(1, "token-app-1")
+	db.AdminUser(1).AppWithToken(2, "token-app-2")
+
+	// The limit allows exactly the configured number of creations.
+	assert.Equal(t, 200, postMessageWithToken(t, server, "token-app-1").StatusCode)
+	assert.Equal(t, 200, postMessageWithToken(t, server, "token-app-1").StatusCode)
+
+	// The next request is rejected with a recognizable rate-limit response.
+	res := postMessageWithToken(t, server, "token-app-1")
+	assert.Equal(t, 429, res.StatusCode)
+	assert.Equal(t, "60", res.Header.Get("Retry-After"))
+	errBody := &model.Error{}
+	assert.Nil(t, json.NewDecoder(res.Body).Decode(errBody))
+	assert.Equal(t, &model.Error{
+		Error:            "Too Many Requests",
+		ErrorCode:        429,
+		ErrorDescription: "rate limit exceeded: too many messages for this application, retry later",
+	}, errBody)
+
+	// The rejected request was neither stored nor pushed: only the two
+	// accepted messages exist for the application.
+	msgs, err := db.GetMessagesByApplication(1)
+	assert.Nil(t, err)
+	assert.Len(t, msgs, 2)
+
+	// Other applications on the same instance are unaffected.
+	assert.Equal(t, 200, postMessageWithToken(t, server, "token-app-2").StatusCode)
+
+	// The existing read interfaces are unaffected.
+	req, err := http.NewRequest("GET", server.URL+"/message", nil)
+	assert.Nil(t, err)
+	req.SetBasicAuth("admin", "pw")
+	res, err = client.Do(req)
+	assert.Nil(t, err)
+	assert.Equal(t, 200, res.StatusCode)
+	paged := &model.PagedMessages{}
+	assert.Nil(t, json.NewDecoder(res.Body).Decode(paged))
+	assert.Len(t, paged.Messages, 3)
+}
+
+func TestPerAppMessageRateLimit_ConcurrentRequests(t *testing.T) {
+	const limit = 10
+	server, db, closeServer := newRateLimitedServer(t, limit, 60)
+	defer closeServer()
+
+	db.AdminUser(1).AppWithToken(1, "token-app-1")
+
+	const requests = 50
+	var wg sync.WaitGroup
+	statuses := make([]int, requests)
+
+	start := make(chan struct{})
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // release every goroutine at once to maximize contention
+			statuses[i] = postMessageWithToken(t, server, "token-app-1").StatusCode
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var accepted, rejected int
+	for _, status := range statuses {
+		switch status {
+		case 200:
+			accepted++
+		case 429:
+			rejected++
+		default:
+			t.Fatalf("unexpected status %d", status)
+		}
+	}
+	assert.Equal(t, limit, accepted, "exactly the configured number of requests must be accepted")
+	assert.Equal(t, requests-limit, rejected)
+
+	msgs, err := db.GetMessagesByApplication(1)
+	assert.Nil(t, err)
+	assert.Len(t, msgs, limit)
+}
+
+func TestPerAppMessageRateLimit_DisabledByDefault(t *testing.T) {
+	// PerApp 0 means the limiter is disabled; no request may be rejected.
+	server, db, closeServer := newRateLimitedServer(t, 0, 60)
+	defer closeServer()
+
+	db.AdminUser(1).AppWithToken(1, "token-app-1")
+
+	for i := 0; i < 10; i++ {
+		res := postMessageWithToken(t, server, "token-app-1")
+		assert.Equal(t, 200, res.StatusCode)
+		assert.Empty(t, res.Header.Get("Retry-After"))
+	}
+	msgs, err := db.GetMessagesByApplication(1)
+	assert.Nil(t, err)
+	assert.Len(t, msgs, 10)
 }
 
 func doRequestAndExpect(t *testing.T, req *http.Request, code int, json string) {

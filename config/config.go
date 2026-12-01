@@ -40,6 +40,17 @@ type MCP struct {
 	Enabled bool
 }
 
+// MessageRateLimit configures per-application rate limiting for message
+// creation. A non-positive PerApp value disables limiting, which is the
+// default.
+type MessageRateLimit struct {
+	// PerApp is the maximum number of messages an application may create
+	// within Window. A value <= 0 disables rate limiting.
+	PerApp int
+	// WindowSeconds is the length of the sliding rate-limit window.
+	WindowSeconds int
+}
+
 type Server struct {
 	KeepAlivePeriodSeconds int
 	ListenAddr             string
@@ -93,6 +104,7 @@ type Configuration struct {
 	LocalAuthEnabled  bool
 	OIDC              OIDC
 	MCP               MCP
+	MessageRateLimit  MessageRateLimit
 	NoColor           string
 }
 
@@ -135,6 +147,10 @@ func Get() (*Configuration, []FutureLog) {
 		},
 		MCP: MCP{
 			Enabled: true,
+		},
+		MessageRateLimit: MessageRateLimit{
+			PerApp:        0,
+			WindowSeconds: 60,
 		},
 	}
 
@@ -191,6 +207,9 @@ func Get() (*Configuration, []FutureLog) {
 	add(parseBool(&c.MCP.Enabled, EnvMCPEnabled))
 	add(parseBool(&c.LocalAuthEnabled, EnvLocalAuthEnabled))
 
+	add(parseInt(&c.MessageRateLimit.PerApp, EnvMessageRateLimitPerApp))
+	add(parseInt(&c.MessageRateLimit.WindowSeconds, EnvMessageRateLimitWindowSeconds))
+
 	add(parseBool(&c.OIDC.Enabled, EnvOIDCEnabled))
 	add(parseString(&c.OIDC.Issuer, EnvOIDCIssuer))
 	add(parseString(&c.OIDC.ClientID, EnvOIDCClientID))
@@ -216,6 +235,12 @@ func Get() (*Configuration, []FutureLog) {
 	}
 	if c.Registration && !c.LocalAuthEnabled {
 		logs = append(logs, futureFatal("registration requires local authentication to be enabled"))
+	}
+	if c.MessageRateLimit.PerApp < 0 {
+		logs = append(logs, futureFatal("message rate limit per application must not be negative"))
+	}
+	if c.MessageRateLimit.PerApp > 0 && c.MessageRateLimit.WindowSeconds <= 0 {
+		logs = append(logs, futureFatal("message rate limit window must be positive when per-application limiting is enabled"))
 	}
 	return c, logs
 }

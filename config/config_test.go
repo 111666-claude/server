@@ -130,6 +130,85 @@ func TestNotAddSlash(t *testing.T) {
 	assert.Equal(t, "../data/", conf.UploadedImagesDir)
 }
 
+func TestMessageRateLimit(t *testing.T) {
+	mode.Set(mode.TestDev)
+	assertNoFatal := func(t *testing.T, logs []FutureLog) {
+		for _, entry := range logs {
+			assert.NotEqual(t, zerolog.FatalLevel, entry.Level)
+		}
+	}
+
+	t.Run("disabled by default", func(t *testing.T) {
+		conf, logs := Get()
+		assert.False(t, conf.MessageRateLimit.PerApp > 0)
+		assertNoFatal(t, logs)
+	})
+
+	t.Run("enabled through env", func(t *testing.T) {
+		t.Setenv(EnvMessageRateLimitPerApp, "100")
+		t.Setenv(EnvMessageRateLimitWindowSeconds, "30")
+		conf, logs := Get()
+		assert.Equal(t, 100, conf.MessageRateLimit.PerApp)
+		assert.Equal(t, 30, conf.MessageRateLimit.WindowSeconds)
+		assertNoFatal(t, logs)
+	})
+
+	t.Run("window may stay at default when limiting is enabled", func(t *testing.T) {
+		t.Setenv(EnvMessageRateLimitPerApp, "5")
+		conf, logs := Get()
+		assert.Equal(t, 5, conf.MessageRateLimit.PerApp)
+		assert.Equal(t, 60, conf.MessageRateLimit.WindowSeconds)
+		assertNoFatal(t, logs)
+	})
+
+	t.Run("explicit zero disables limiting regardless of window", func(t *testing.T) {
+		t.Setenv(EnvMessageRateLimitPerApp, "0")
+		t.Setenv(EnvMessageRateLimitWindowSeconds, "0")
+		conf, logs := Get()
+		assert.Equal(t, 0, conf.MessageRateLimit.PerApp)
+		assertNoFatal(t, logs)
+	})
+}
+
+func TestMessageRateLimitInvalid(t *testing.T) {
+	tests := []struct {
+		name        string
+		env         map[string]string
+		wantMessage string
+	}{
+		{
+			name:        "negative limit",
+			env:         map[string]string{EnvMessageRateLimitPerApp: "-1"},
+			wantMessage: "message rate limit per application must not be negative",
+		},
+		{
+			name: "non-positive window with enabled limit",
+			env: map[string]string{
+				EnvMessageRateLimitPerApp:        "10",
+				EnvMessageRateLimitWindowSeconds: "0",
+			},
+			wantMessage: "message rate limit window must be positive when per-application limiting is enabled",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mode.Set(mode.TestDev)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			_, logs := Get()
+			var fatals []FutureLog
+			for _, entry := range logs {
+				if entry.Level == zerolog.FatalLevel {
+					fatals = append(fatals, entry)
+				}
+			}
+			assert.Equal(t, []FutureLog{futureFatal(tc.wantMessage)}, fatals)
+		})
+	}
+}
+
 func TestParseList(t *testing.T) {
 	const env = "GOTIFY_TEST_PARSELIST"
 

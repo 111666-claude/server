@@ -28,12 +28,21 @@ func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func startMCPServer(t *testing.T, enabled bool) (*testdb.Database, *httptest.Server) {
+	return startMCPServerWithRateLimit(t, enabled, 0, 60)
+}
+
+func startMCPServerWithRateLimit(t *testing.T, enabled bool, rateLimitPerApp, windowSeconds int) (*testdb.Database, *httptest.Server) {
 	mode.Set(mode.TestDev)
 	db := testdb.NewDBWithDefaultUser(t)
 	g, closable := Create(
 		db.GormDatabase,
 		&model.VersionInfo{Version: "1.0.0"},
-		&config.Configuration{PassStrength: 5, LocalAuthEnabled: true, MCP: config.MCP{Enabled: enabled}},
+		&config.Configuration{
+			PassStrength:     5,
+			LocalAuthEnabled: true,
+			MCP:              config.MCP{Enabled: enabled},
+			MessageRateLimit: config.MessageRateLimit{PerApp: rateLimitPerApp, WindowSeconds: windowSeconds},
+		},
 	)
 	server := httptest.NewServer(g)
 	t.Cleanup(func() {
@@ -106,6 +115,36 @@ func TestMCP_SendMessage(t *testing.T) {
 	assert.Equal(t, "custom", msg.Title)
 	assert.Equal(t, 8, msg.Priority)
 	assert.Empty(t, msg.Extras)
+}
+
+func TestMCP_RateLimited(t *testing.T) {
+	// One message per application per window: the second call must fail and
+	// no second message may be stored.
+	db, server := startMCPServerWithRateLimit(t, true, 1, 60)
+	app := db.User(5).NewAppWithToken(3, "apptoken")
+
+	session, err := connectMCP(t, server.URL+"/mcp", "Authorization", "Bearer apptoken")
+	require.NoError(t, err)
+	defer session.Close()
+
+	call := func() (*mcp.CallToolResult, error) {
+		return session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "send_message",
+			Arguments: map[string]any{"message": "hello"},
+		})
+	}
+
+	res, err := call()
+	require.NoError(t, err)
+	assert.False(t, res.IsError)
+
+	res, err = call()
+	require.NoError(t, err)
+	assert.True(t, res.IsError, "the rate-limited call must be surfaced as a tool error")
+
+	msgs, err := db.GetMessagesByApplication(app.ID)
+	require.NoError(t, err)
+	assert.Len(t, msgs, 1, "rate-limited messages must not be stored")
 }
 
 func TestMCP_EmptyMessage(t *testing.T) {
