@@ -28,6 +28,7 @@ type MessageSuite struct {
 	ctx             *gin.Context
 	recorder        *httptest.ResponseRecorder
 	notifiedMessage *model.MessageExternal
+	notifiedCount   int
 }
 
 func (s *MessageSuite) BeforeTest(suiteName, testName string) {
@@ -37,6 +38,7 @@ func (s *MessageSuite) BeforeTest(suiteName, testName string) {
 	s.ctx.Request = httptest.NewRequest("GET", "/irrelevant", nil)
 	s.db = testdb.NewDB(s.T())
 	s.notifiedMessage = nil
+	s.notifiedCount = 0
 	s.a = &MessageAPI{DB: s.db, Notifier: s}
 }
 
@@ -46,6 +48,7 @@ func (s *MessageSuite) AfterTest(string, string) {
 
 func (s *MessageSuite) Notify(userID uint, msg *model.MessageExternal) {
 	s.notifiedMessage = msg
+	s.notifiedCount++
 }
 
 func (s *MessageSuite) Test_ensureCorrectJsonRepresentation() {
@@ -647,6 +650,131 @@ func (s *MessageSuite) Test_CreateMessage_appToken_ignoresBodyAppId() {
 		assert.Empty(s.T(), msgs7)
 	}
 	assert.Equal(s.T(), 200, s.recorder.Code)
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKey_retryReturnsFirstWithoutNotify() {
+	t, _ := time.Parse("2006/01/02", "2017/01/02")
+	timeNow = func() time.Time { return t }
+	defer func() { timeNow = time.Now }()
+
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	first := s.postMessage(app, `{"message": "mymessage", "idempotency_key": "key-1"}`, "key-1")
+	second := s.postMessage(app, `{"message": "mymessage", "idempotency_key": "key-1"}`, "key-1")
+
+	expected := &model.MessageExternal{ID: 1, ApplicationID: 7, Title: "", Message: "mymessage", Priority: intPtr(0), Date: t}
+	assert.Equal(s.T(), 200, first.Code)
+	assert.Equal(s.T(), 200, second.Code)
+	test.BodyEquals(s.T(), expected, first)
+	test.BodyEquals(s.T(), expected, second)
+	assert.Equal(s.T(), 1, s.notifiedCount, "a retry must not push a notification")
+
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs, 1, "a retry must not be stored")
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKeyViaHeader() {
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	first := s.postMessage(app, `{"message": "mymessage"}`, "header-key")
+	second := s.postMessage(app, `{"message": "mymessage"}`, "header-key")
+
+	assert.Equal(s.T(), 200, first.Code)
+	assert.Equal(s.T(), 200, second.Code)
+	assert.Equal(s.T(), 1, s.notifiedCount)
+
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs, 1)
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKey_conflictingContent_409() {
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	first := s.postMessage(app, `{"message": "mymessage", "idempotency_key": "key-1"}`, "")
+	second := s.postMessage(app, `{"message": "other message", "idempotency_key": "key-1"}`, "")
+
+	assert.Equal(s.T(), 200, first.Code)
+	assert.Equal(s.T(), 409, second.Code)
+	assert.Equal(s.T(), 1, s.notifiedCount, "a conflicting retry must not push a notification")
+
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs, 1)
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKey_bodyAndHeaderMismatch_400() {
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	recorder := s.postMessage(app, `{"message": "mymessage", "idempotency_key": "body-key"}`, "header-key")
+
+	assert.Equal(s.T(), 400, recorder.Code)
+	assert.Equal(s.T(), 0, s.notifiedCount)
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Empty(s.T(), msgs)
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKey_tooLong_400() {
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	recorder := s.postMessage(app, `{"message": "mymessage"}`, strings.Repeat("k", model.IdempotencyKeyMaxLength+1))
+
+	assert.Equal(s.T(), 400, recorder.Code)
+	assert.Equal(s.T(), 0, s.notifiedCount)
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Empty(s.T(), msgs)
+}
+
+func (s *MessageSuite) Test_CreateMessage_withoutIdempotencyKey_stillCreatesEachTime() {
+	app := s.db.User(4).NewAppWithToken(7, "app-token")
+
+	for i := 0; i < 2; i++ {
+		recorder := s.postMessage(app, `{"message": "mymessage"}`, "")
+		assert.Equal(s.T(), 200, recorder.Code)
+	}
+
+	assert.Equal(s.T(), 2, s.notifiedCount, "requests without a key keep the previous behavior")
+	msgs, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs, 2)
+}
+
+func (s *MessageSuite) Test_CreateMessage_idempotencyKey_perApplication() {
+	user := s.db.User(4)
+	app7 := user.NewAppWithToken(7, "app-token-7")
+	app8 := user.NewAppWithToken(8, "app-token-8")
+
+	// The same key is used for a different application, so each app stores its own message.
+	first := s.postMessage(app7, `{"message": "mymessage"}`, "shared-key")
+	second := s.postMessage(app8, `{"message": "mymessage"}`, "shared-key")
+
+	assert.Equal(s.T(), 200, first.Code)
+	assert.Equal(s.T(), 200, second.Code)
+	assert.Equal(s.T(), 2, s.notifiedCount, "different applications may use the same key independently")
+
+	msgs7, err := s.db.GetMessagesByApplication(7)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs7, 1)
+	msgs8, err := s.db.GetMessagesByApplication(8)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs8, 1)
+}
+
+// postMessage creates a message request authenticated as app with an optional Idempotency-Key header and executes the handler.
+func (s *MessageSuite) postMessage(app *model.Application, body, idempotencyKey string) *httptest.ResponseRecorder {
+	s.recorder = httptest.NewRecorder()
+	s.ctx, _ = gin.CreateTestContext(s.recorder)
+	s.ctx.Request = httptest.NewRequest("POST", "/message", strings.NewReader(body))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	if idempotencyKey != "" {
+		s.ctx.Request.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	auth.RegisterApplication(s.ctx, app)
+	s.a.CreateMessage(s.ctx)
+	return s.recorder
 }
 
 func (s *MessageSuite) withURL(scheme, host, path, query string) {

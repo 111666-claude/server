@@ -1616,6 +1616,13 @@
             "schema": {
               "$ref": "#/definitions/CreateMessage"
             }
+          },
+          {
+            "maxLength": 255,
+            "type": "string",
+            "description": "an optional key that makes retries safe. Retrying with the same key, application and content returns the initially created message without storing or pushing it again.",
+            "name": "Idempotency-Key",
+            "in": "header"
           }
         ],
         "responses": {
@@ -1639,6 +1646,12 @@
           },
           "403": {
             "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "Conflict, the idempotency key was already used with different message content",
             "schema": {
               "$ref": "#/definitions/Error"
             }
@@ -2830,6 +2843,12 @@
               "temperature": 23
             }
           }
+        },
+        "idempotency_key": {
+          "description": "The optional idempotency key. Retries that use the same key for the same\napplication and the same content return the initially created message\ninstead of creating a duplicate. Reusing a key with different content is\nrejected. It can also be supplied via the `Idempotency-Key` header.",
+          "type": "string",
+          "x-go-name": "IdempotencyKey",
+          "example": "9a5c3f6e-1d2b-4c7a-8e9f-0a1b2c3d4e5f"
         },
         "message": {
           "description": "The message. Markdown (excluding html) is allowed.",

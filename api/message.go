@@ -24,6 +24,7 @@ type MessageDatabase interface {
 	DeleteMessagesByUser(userID uint) error
 	DeleteMessagesByApplication(applicationID uint) error
 	CreateMessage(message *model.Message) error
+	CreateMessageIdempotent(message *model.Message, key string) (bool, *model.Message, error)
 }
 
 var timeNow = time.Now
@@ -343,6 +344,12 @@ func (a *MessageAPI) DeleteMessage(ctx *gin.Context) {
 //	  required: true
 //	  schema:
 //	    $ref: "#/definitions/CreateMessage"
+//	- name: Idempotency-Key
+//	  in: header
+//	  description: an optional key that makes retries safe. Retrying with the same key, application and content returns the initially created message without storing or pushing it again.
+//	  required: false
+//	  type: string
+//	  maxLength: 255
 //	responses:
 //	  200:
 //	    description: Ok
@@ -360,9 +367,25 @@ func (a *MessageAPI) DeleteMessage(ctx *gin.Context) {
 //	    description: Forbidden
 //	    schema:
 //	        $ref: "#/definitions/Error"
+//	  409:
+//	    description: Conflict, the idempotency key was already used with different message content
+//	    schema:
+//	        $ref: "#/definitions/Error"
 func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 	message := model.CreateMessage{}
 	if err := ctx.Bind(&message); err != nil {
+		return
+	}
+
+	if key := ctx.GetHeader("Idempotency-Key"); key != "" {
+		if message.IdempotencyKey != "" && message.IdempotencyKey != key {
+			ctx.AbortWithError(400, errors.New("idempotency key in body conflicts with Idempotency-Key header"))
+			return
+		}
+		message.IdempotencyKey = key
+	}
+	if len(message.IdempotencyKey) > model.IdempotencyKeyMaxLength {
+		ctx.AbortWithError(400, errors.New("idempotency key is too long"))
 		return
 	}
 
@@ -384,7 +407,12 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 	}
 
 	created, err := a.createMessage(app, &message)
-	if success := successOrAbort(ctx, 500, err); !success {
+	if err != nil {
+		if errors.Is(err, model.ErrIdempotencyKeyConflict) {
+			ctx.AbortWithError(409, err)
+			return
+		}
+		successOrAbort(ctx, 500, err)
 		return
 	}
 	ctx.JSON(200, created)
@@ -402,9 +430,21 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 	}
 
 	msgInternal := toInternalMessage(message)
-	if err := a.DB.CreateMessage(msgInternal); err != nil {
+
+	if key := message.IdempotencyKey; key != "" {
+		created, result, err := a.DB.CreateMessageIdempotent(msgInternal, key)
+		if err != nil {
+			return nil, err
+		}
+		// A retry returns the message created by the first request; it must not be
+		// stored or pushed again.
+		if !created {
+			return toExternalMessage(result), nil
+		}
+	} else if err := a.DB.CreateMessage(msgInternal); err != nil {
 		return nil, err
 	}
+
 	a.Notifier.Notify(app.UserID, toExternalMessage(msgInternal))
 	return toExternalMessage(msgInternal), nil
 }
