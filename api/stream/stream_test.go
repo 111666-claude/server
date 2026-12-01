@@ -15,11 +15,14 @@ import (
 	"github.com/fortytw2/leaktest"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	gotifyapi "github.com/gotify/server/v3/api"
 	"github.com/gotify/server/v3/auth"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
+	"github.com/gotify/server/v3/test/testdb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFailureOnNormalHttpRequest(t *testing.T) {
@@ -456,6 +459,247 @@ func TestMultipleClients(t *testing.T) {
 	expectNoMessage(userThree...)
 }
 
+func TestSubscriptionFiltersMessagesByApplication(t *testing.T) {
+	mode.Set(mode.TestDev)
+	defer leaktest.Check(t)()
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	userOne := db.User(1)
+	userOne.App(1)
+	userOne.NewAppWithToken(2, "app2")
+	userOne.NewAppWithToken(3, "app3")
+
+	server, api := bootTestServerWithDB(staticUserID(), db)
+	defer server.Close()
+	defer api.Close()
+
+	all := testClient(t, wsURL(server.URL))
+	defer all.conn.Close()
+	one := testClient(t, wsURLWithApps(server.URL, 1))
+	defer one.conn.Close()
+	two := testClient(t, wsURLWithApps(server.URL, 2))
+	defer two.conn.Close()
+	both := testClient(t, wsURLWithApps(server.URL, 1, 2))
+	defer both.conn.Close()
+
+	waitForConnectedClients(api, 4)
+
+	api.Notify(1, &model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"})
+	expectMessage(&model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"}, all, one, both)
+	expectNoMessage(two)
+
+	api.Notify(1, &model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"})
+	expectMessage(&model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"}, all, two, both)
+	expectNoMessage(one)
+
+	// A message from another application of the same user must not leak to a
+	// subscription which does not name it.
+	api.Notify(1, &model.MessageExternal{ID: 3, ApplicationID: 3, Message: "other"})
+	expectMessage(&model.MessageExternal{ID: 3, ApplicationID: 3, Message: "other"}, all)
+	expectNoMessage(one, two, both)
+}
+
+func TestSubscriptionDefaultStreamsAllApplications(t *testing.T) {
+	mode.Set(mode.TestDev)
+	defer leaktest.Check(t)()
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	userOne := db.User(1)
+	userOne.App(1)
+	userOne.NewAppWithToken(2, "app2")
+
+	server, api := bootTestServerWithDB(staticUserID(), db)
+	defer server.Close()
+	defer api.Close()
+
+	// Neither an absent nor an explicitly empty filter may restrict the stream.
+	absent := testClient(t, wsURL(server.URL))
+	defer absent.conn.Close()
+	empty := testClient(t, wsURL(server.URL)+"?apps=")
+	defer empty.conn.Close()
+
+	waitForConnectedClients(api, 2)
+
+	api.Notify(1, &model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"})
+	expectMessage(&model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"}, absent, empty)
+
+	api.Notify(1, &model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"})
+	expectMessage(&model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"}, absent, empty)
+}
+
+func TestSubscriptionRejectsUnknownAndForeignApplications(t *testing.T) {
+	mode.Set(mode.TestDev)
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	db.User(1).App(1)
+	db.User(2).App(2)
+
+	server, api := bootTestServerWithDB(staticUserID(), db)
+	defer server.Close()
+	defer api.Close()
+
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{"nonexistent", wsURLWithApps(server.URL, 999)},
+		{"foreign", wsURLWithApps(server.URL, 2)},
+		{"mixed valid and foreign", wsURL(server.URL) + "?apps=1,2"},
+		{"invalid", wsURL(server.URL) + "?apps=abc"},
+		{"zero", wsURLWithApps(server.URL, 0)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, resp, err := websocket.DefaultDialer.Dial(tc.url, nil)
+			if conn != nil {
+				conn.Close()
+			}
+			assert.Error(t, err, "the upgrade must be rejected before the websocket is established")
+			require.NotNil(t, resp)
+			expected := http.StatusNotFound
+			if tc.name == "invalid" || tc.name == "zero" {
+				expected = http.StatusBadRequest
+			}
+			assert.Equal(t, expected, resp.StatusCode)
+		})
+	}
+
+	// A rejected subscription must not register a client.
+	assert.Equal(t, 0, countClients(api))
+}
+
+func TestSubscriptionClosesConnectionWhenApplicationIsDeleted(t *testing.T) {
+	mode.Set(mode.Prod)
+	defer leaktest.Check(t)()
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	userOne := db.User(1)
+	userOne.App(1)
+	userOne.NewAppWithToken(2, "app2")
+
+	server, api := bootTestServerWithDB(staticUserID(), db)
+	defer server.Close()
+	defer api.Close()
+
+	all := testClient(t, wsURL(server.URL))
+	defer all.conn.Close()
+	one := testClient(t, wsURLWithApps(server.URL, 1))
+	defer one.conn.Close()
+	two := testClient(t, wsURLWithApps(server.URL, 2))
+	defer two.conn.Close()
+
+	waitForConnectedClients(api, 3)
+
+	api.NotifyDeletedApplication(1, 1)
+
+	// The subscriber of the deleted application must not receive anything
+	// anymore, while the remaining clients stay connected.
+	api.Notify(1, &model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"})
+	expectNoMessage(one)
+	expectMessage(&model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"}, all)
+
+	api.Notify(1, &model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"})
+	expectMessage(&model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"}, all, two)
+
+	// The closed subscription must be removed from the bookkeeping.
+	assert.Eventually(t, func() bool { return countClients(api) == 2 }, time.Second, 10*time.Millisecond)
+}
+
+func TestSubscriptionRejectsApplicationAfterTokenDeletion(t *testing.T) {
+	mode.Set(mode.TestDev)
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	db.User(1).Client(1).App(1)
+
+	authentication := auth.Auth{DB: db, LocalAuthEnabled: true}
+	api := New(500*time.Millisecond, 500*time.Millisecond, []string{}, db)
+	defer api.Close()
+
+	router := gin.New()
+	router.Use(authentication.RequireClient)
+	router.GET("/", api.Handle)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	// A valid token can connect.
+	validURL := wsURL(server.URL) + "?apps=1&token=client1"
+	conn, _, err := websocket.DefaultDialer.Dial(validURL, nil)
+	require.NoError(t, err)
+	conn.Close()
+	waitForConnectedClients(api, 1)
+
+	// Removing the client invalidates the token for new connections.
+	require.NoError(t, db.DeleteClientByID(1))
+	header := http.Header{"X-Gotify-Key": []string{"client1"}}
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL(server.URL)+"?apps=1", header)
+	if conn != nil {
+		conn.Close()
+	}
+	assert.Error(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+func TestSubscriptionStopsWhenApplicationIsDeleted(t *testing.T) {
+	mode.Set(mode.Prod)
+	defer leaktest.Check(t)()
+
+	db := testdb.NewDB(t)
+	defer db.Close()
+	userOne := db.User(1)
+	userOne.App(1)
+	userOne.NewAppWithToken(2, "app2")
+
+	server, api := bootTestServerWithDB(staticUserID(), db)
+	defer server.Close()
+	defer api.Close()
+
+	one := testClient(t, wsURLWithApps(server.URL, 1))
+	defer one.conn.Close()
+	two := testClient(t, wsURLWithApps(server.URL, 2))
+	defer two.conn.Close()
+	both := testClient(t, wsURLWithApps(server.URL, 1, 2))
+	defer both.conn.Close()
+	all := testClient(t, wsURL(server.URL))
+	defer all.conn.Close()
+
+	waitForConnectedClients(api, 4)
+
+	// The application is deleted through the API, which notifies the stream.
+	applicationAPI := &gotifyapi.ApplicationAPI{
+		DB:            db,
+		ImageDir:      t.TempDir() + "/",
+		NotifyDeleted: api.NotifyDeletedApplication,
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest("DELETE", "/application/1", nil)
+	ctx.Params = gin.Params{{Key: "id", Value: "1"}}
+	auth.RegisterUser(ctx, &model.User{ID: 1})
+	applicationAPI.DeleteApplication(ctx)
+	require.Equal(t, 200, recorder.Code)
+
+	// Subscriptions naming the deleted application must not receive anything
+	// anymore, while subscriptions of other applications stay connected.
+	api.Notify(1, &model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"})
+	expectNoMessage(one, both)
+	expectMessage(&model.MessageExternal{ID: 1, ApplicationID: 1, Message: "one"}, all)
+
+	// Wait until the removed client is cleaned up, then make sure no remaining
+	// subscription references the deleted application.
+	assert.Eventually(t, func() bool { return countClients(api) == 3 }, time.Second, 10*time.Millisecond)
+
+	// A subscription that covered other applications continues to work.
+	api.Notify(1, &model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"})
+	expectMessage(&model.MessageExternal{ID: 2, ApplicationID: 2, Message: "two"}, all, two, both)
+}
+
 func Test_sameOrigin_returnsTrue(t *testing.T) {
 	mode.Set(mode.Prod)
 	req := httptest.NewRequest("GET", "http://example.com/stream", nil)
@@ -609,10 +853,14 @@ func (c *testingClient) expectNoMessage() {
 }
 
 func bootTestServer(handlerFunc gin.HandlerFunc) (*httptest.Server, *API) {
+	return bootTestServerWithDB(handlerFunc, nil)
+}
+
+func bootTestServerWithDB(handlerFunc gin.HandlerFunc, db ApplicationDatabase) (*httptest.Server, *API) {
 	r := gin.New()
 	r.Use(handlerFunc)
 	// ping every 500 ms, and the client has 500 ms to respond
-	api := New(500*time.Millisecond, 500*time.Millisecond, []string{})
+	api := New(500*time.Millisecond, 500*time.Millisecond, []string{}, db)
 
 	r.GET("/", api.Handle)
 	server := httptest.NewServer(r)
@@ -621,6 +869,18 @@ func bootTestServer(handlerFunc gin.HandlerFunc) (*httptest.Server, *API) {
 
 func wsURL(httpURL string) string {
 	return "ws" + strings.TrimPrefix(httpURL, "http")
+}
+
+func wsURLWithApps(httpURL string, apps ...uint) string {
+	url := wsURL(httpURL)
+	if len(apps) == 0 {
+		return url
+	}
+	values := make([]string, len(apps))
+	for i, app := range apps {
+		values[i] = fmt.Sprint(app)
+	}
+	return url + "?apps=" + strings.Join(values, ",")
 }
 
 func staticUserID() gin.HandlerFunc {

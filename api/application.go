@@ -32,6 +32,8 @@ type ApplicationDatabase interface {
 type ApplicationAPI struct {
 	DB       ApplicationDatabase
 	ImageDir string
+	// NotifyDeleted is called with the owner and id of a deleted application.
+	NotifyDeleted func(userID, applicationID uint)
 }
 
 // Application Params Model
@@ -205,6 +207,9 @@ func (a *ApplicationAPI) DeleteApplication(ctx *gin.Context) {
 			}
 			if success := successOrAbort(ctx, 500, a.DB.DeleteApplicationByID(id)); !success {
 				return
+			}
+			if a.NotifyDeleted != nil {
+				a.NotifyDeleted(app.UserID, app.ID)
 			}
 			if app.Image != "" {
 				os.Remove(a.ImageDir + app.Image)

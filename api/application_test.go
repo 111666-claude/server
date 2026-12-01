@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gorm.io/gorm"
 )
 
 func TestApplicationSuite(t *testing.T) {
@@ -425,6 +426,57 @@ func (s *ApplicationSuite) Test_DeleteApplication() {
 
 	assert.Equal(s.T(), 200, s.recorder.Code)
 	s.db.AssertAppNotExist(1)
+}
+
+func (s *ApplicationSuite) Test_DeleteApplication_notifiesSubscription() {
+	s.db.User(5).App(1)
+
+	var notifiedUserID, notifiedApplicationID uint
+	s.a.NotifyDeleted = func(userID, applicationID uint) {
+		notifiedUserID = userID
+		notifiedApplicationID = applicationID
+	}
+
+	test.WithUser(s.ctx, 5)
+	s.ctx.Request = httptest.NewRequest("DELETE", "/application/1", nil)
+	s.ctx.Params = gin.Params{{Key: "id", Value: "1"}}
+
+	s.a.DeleteApplication(s.ctx)
+
+	assert.Equal(s.T(), 200, s.recorder.Code)
+	assert.Equal(s.T(), uint(5), notifiedUserID)
+	assert.Equal(s.T(), uint(1), notifiedApplicationID)
+	s.db.AssertAppNotExist(1)
+}
+
+func (s *ApplicationSuite) Test_DeleteApplication_doesNotNotifyWhenDeletionFails() {
+	s.db.User(5).App(1)
+
+	notified := false
+	s.a.NotifyDeleted = func(uint, uint) { notified = true }
+
+	injected := errors.New("injected delete failure")
+	require.NoError(s.T(), s.db.DB.Callback().Delete().Before("gorm:delete").Register("test:fail_application_delete", func(tx *gorm.DB) {
+		if tx.Error != nil {
+			return
+		}
+		if _, ok := tx.Statement.Dest.(*model.Application); ok {
+			tx.AddError(injected)
+		}
+	}))
+	defer func() {
+		assert.NoError(s.T(), s.db.DB.Callback().Delete().Remove("test:fail_application_delete"))
+	}()
+
+	test.WithUser(s.ctx, 5)
+	s.ctx.Request = httptest.NewRequest("DELETE", "/application/1", nil)
+	s.ctx.Params = gin.Params{{Key: "id", Value: "1"}}
+
+	s.a.DeleteApplication(s.ctx)
+
+	assert.Equal(s.T(), 500, s.recorder.Code)
+	assert.False(s.T(), notified, "a failed delete must not close the client subscriptions")
+	s.db.AssertAppExist(1)
 }
 
 func (s *ApplicationSuite) Test_UploadAppImage_NoImageProvided_expectBadRequest() {

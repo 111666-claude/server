@@ -28,17 +28,44 @@ type client struct {
 	userID  uint
 	token   string
 	once    once
+	// applications is the set of application ids the client subscribed to.
+	// A nil set means that the client receives messages from all applications.
+	applications map[uint]struct{}
 }
 
-func newClient(conn *websocket.Conn, userID uint, token string, onClose func(*client)) *client {
+func newClient(conn *websocket.Conn, userID uint, token string, applications map[uint]struct{}, onClose func(*client)) *client {
 	return &client{
-		conn:    conn,
-		write:   make(chan *model.MessageExternal, 1),
-		closed:  make(chan struct{}),
-		userID:  userID,
-		token:   token,
-		onClose: onClose,
+		conn:         conn,
+		write:        make(chan *model.MessageExternal, 1),
+		closed:       make(chan struct{}),
+		userID:       userID,
+		token:        token,
+		applications: applications,
+		onClose:      onClose,
 	}
+}
+
+// subscribed reports whether the client is interested in messages from the
+// given application. A client without an explicit subscription receives
+// messages from every application.
+func (c *client) subscribed(applicationID uint) bool {
+	if c.applications == nil {
+		return true
+	}
+	_, ok := c.applications[applicationID]
+	return ok
+}
+
+// unsubscribe removes the application from the client's subscription and
+// reports whether the client is still subscribed to at least one application.
+// Callers must hold the API lock because it mutates the shared set.
+func (c *client) unsubscribe(applicationID uint) bool {
+	if c.applications == nil {
+		// Unrestricted clients are not filtered and therefore unaffected.
+		return true
+	}
+	delete(c.applications, applicationID)
+	return len(c.applications) > 0
 }
 
 // Close closes the connection.

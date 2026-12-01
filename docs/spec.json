@@ -2139,6 +2139,7 @@
             "basicAuth": []
           }
         ],
+        "description": "The optional `apps` query parameter restricts the stream to the given\napplication ids: `?apps=1,2,3`. It may be repeated. When omitted or empty,\nmessages from all applications of the user are streamed.",
         "produces": [
           "application/json"
         ],
@@ -2147,6 +2148,19 @@
         ],
         "summary": "Websocket, return newly created messages.",
         "operationId": "streamMessages",
+        "parameters": [
+          {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "collectionFormat": "multi",
+            "description": "comma separated application ids to subscribe to, may be repeated",
+            "name": "apps",
+            "in": "query"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Ok",
@@ -2168,6 +2182,12 @@
           },
           "403": {
             "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "Not Found",
             "schema": {
               "$ref": "#/definitions/Error"
             }

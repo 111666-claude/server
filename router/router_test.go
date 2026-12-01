@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
@@ -43,7 +45,7 @@ func (s *IntegrationSuite) BeforeTest(string, string) {
 		s.db.GormDatabase,
 		&model.VersionInfo{Version: "1.0.0", BuildDate: "2018-02-20-17:30:47", Commit: "asdasds"},
 		&config.Configuration{
-			Server:           config.Server{MaxBodyBytes: 1024},
+			Server:           config.Server{MaxBodyBytes: 1024, Stream: config.Stream{PingPeriodSeconds: 30}},
 			PassStrength:     5,
 			LocalAuthEnabled: true,
 			OIDC:             config.OIDC{IDPName: "Company XYZ SSO"},
@@ -449,6 +451,98 @@ func (s *IntegrationSuite) TestCreateUser_RequiresElevatedAdmin() {
 	created, err := s.db.GetUserByName("newadmin")
 	assert.NoError(s.T(), err)
 	assert.NotNil(s.T(), created)
+}
+
+func (s *IntegrationSuite) TestStreamSubscriptionRejectsUnauthorizedApplications() {
+	s.db.AdminUser(2).AppWithToken(1, "Aapp1")
+	s.db.AdminUser(3).AppWithToken(3, "Aapp3")
+
+	admin := s.db.AdminUser(1)
+	admin.NewAppWithToken(10, "Aadminapp10")
+	admin.NewClientWithToken(5, "Cadminclient")
+
+	wsURL := "ws" + strings.TrimPrefix(s.server.URL, "http")
+	header := http.Header{"X-Gotify-Key": []string{"Cadminclient"}}
+
+	connect := func(path string) (*websocket.Conn, *http.Response, error) {
+		return websocket.DefaultDialer.Dial(wsURL+path, header)
+	}
+
+	// Other users' and nonexistent applications are rejected before the
+	// upgrade and reported as not found to avoid leaking application ids.
+	for _, path := range []string{"/stream?apps=3", "/stream?apps=10,3", "/stream?apps=999"} {
+		conn, resp, err := connect(path)
+		if conn != nil {
+			conn.Close()
+		}
+		assert.Error(s.T(), err)
+		if assert.NotNil(s.T(), resp) {
+			assert.Equal(s.T(), http.StatusNotFound, resp.StatusCode)
+		}
+	}
+
+	// An invalid filter is rejected as a bad request.
+	conn, resp, err := connect("/stream?apps=abc")
+	if conn != nil {
+		conn.Close()
+	}
+	assert.Error(s.T(), err)
+	if assert.NotNil(s.T(), resp) {
+		assert.Equal(s.T(), http.StatusBadRequest, resp.StatusCode)
+	}
+
+	// An authenticated token is required as before.
+	conn, resp, err = websocket.DefaultDialer.Dial(wsURL+"/stream?apps=10", nil)
+	if conn != nil {
+		conn.Close()
+	}
+	assert.Error(s.T(), err)
+	if assert.NotNil(s.T(), resp) {
+		assert.Equal(s.T(), http.StatusUnauthorized, resp.StatusCode)
+	}
+}
+
+func (s *IntegrationSuite) TestStreamSubscriptionDeliversOnlySubscribedApplications() {
+	admin := s.db.AdminUser(1)
+	admin.NewAppWithToken(10, "Aadminapp10")
+	admin.NewAppWithToken(11, "Aadminapp11")
+	admin.NewClientWithToken(5, "Cadminclient")
+
+	wsURL := "ws" + strings.TrimPrefix(s.server.URL, "http")
+	header := http.Header{"X-Gotify-Key": []string{"Cadminclient"}}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL+"/stream?apps=10", header)
+	assert.NoError(s.T(), err)
+	defer conn.Close()
+
+	readMessage := func(timeout time.Duration) *model.MessageExternal {
+		conn.SetReadDeadline(time.Now().Add(timeout))
+		message := &model.MessageExternal{}
+		if err := conn.ReadJSON(message); err != nil {
+			return nil
+		}
+		return message
+	}
+
+	send := func(appToken, appID string) {
+		req := s.newRequest("POST", "message", fmt.Sprintf(`{"message": "hello", "appid": %s}`, appID))
+		req.Header.Set("X-Gotify-Key", appToken)
+		res, err := client.Do(req)
+		assert.NoError(s.T(), err)
+		assert.Equal(s.T(), 200, res.StatusCode)
+	}
+
+	// The subscribed application's message is delivered.
+	send("Aadminapp10", "10")
+	msg := readMessage(2 * time.Second)
+	if assert.NotNil(s.T(), msg) {
+		assert.Equal(s.T(), "hello", msg.Message)
+		assert.Equal(s.T(), uint(10), msg.ApplicationID)
+	}
+
+	// A message from another application of the same user must not be
+	// delivered to the subscription.
+	send("Aadminapp11", "11")
+	assert.Nil(s.T(), readMessage(200*time.Millisecond))
 }
 
 func (s *IntegrationSuite) newRequest(method, url, body string) *http.Request {
