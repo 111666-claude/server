@@ -86,10 +86,19 @@ func (d *GormDatabase) DeleteMessagesByApplication(applicationID uint) error {
 }
 
 // DeleteMessagesByUser deletes all messages from a user.
+// All applications are read and their messages are deleted within a single
+// transaction, so a failure while deleting leaves all messages untouched.
 func (d *GormDatabase) DeleteMessagesByUser(userID uint) error {
-	app, _ := d.GetApplicationsByUser(userID)
-	for _, app := range app {
-		d.DeleteMessagesByApplication(app.ID)
-	}
-	return nil
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		var apps []*model.Application
+		if err := tx.Where("user_id = ?", userID).Order("sort_key, id ASC").Find(&apps).Error; err != nil {
+			return err
+		}
+		for _, app := range apps {
+			if err := tx.Where("application_id = ?", app.ID).Delete(&model.Message{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
