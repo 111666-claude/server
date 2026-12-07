@@ -1637,6 +1637,145 @@
         }
       }
     },
+    "/message/scheduled/{cancelToken}": {
+      "get": {
+        "security": [
+          {
+            "appTokenAuthorizationHeader": []
+          },
+          {
+            "appTokenHeader": []
+          },
+          {
+            "appTokenQuery": []
+          },
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "message"
+        ],
+        "summary": "Get a scheduled message appointment.",
+        "operationId": "getScheduledMessage",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "the revocable identity (cancelToken) or numeric appointment id",
+            "name": "cancelToken",
+            "in": "path",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ok",
+            "schema": {
+              "$ref": "#/definitions/ScheduledMessage"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      },
+      "delete": {
+        "security": [
+          {
+            "appTokenAuthorizationHeader": []
+          },
+          {
+            "appTokenHeader": []
+          },
+          {
+            "appTokenQuery": []
+          },
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "description": "The appointment must belong to the authenticated application token (or to the\nauthenticated client/basic-auth user). Cancelling an already cancelled\nappointment returns its current state; cancelling a delivered appointment\nreturns 409.",
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "message"
+        ],
+        "summary": "Cancel a scheduled message appointment.",
+        "operationId": "cancelScheduledMessage",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "the revocable identity (cancelToken) or numeric appointment id",
+            "name": "cancelToken",
+            "in": "path",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ok",
+            "schema": {
+              "$ref": "#/definitions/ScheduledMessage"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "Conflict, the appointment was already delivered",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      }
+    },
     "/message/{id}": {
       "delete": {
         "security": [
@@ -2794,6 +2933,13 @@
           "x-go-name": "Priority",
           "example": 2
         },
+        "scheduledAt": {
+          "description": "Optional server-side execution time for a one-shot scheduled send.\n\nWhen omitted (or null) the message is created and pushed immediately,\nexactly as before. When set to a future RFC3339 timestamp, the request\nonly stores a single appointment (returned as a ScheduledMessage with a\ncancelToken); the message is written and pushed by the server at\nscheduledAt. Past timestamps are rejected. The time is interpreted by\nthe server clock; prefer UTC.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ScheduledAt",
+          "example": "2026-12-14T09:00:00Z"
+        },
         "title": {
           "description": "The title of the message.",
           "type": "string",
@@ -3373,6 +3519,124 @@
           "example": "gtfya.e2NcJK7AenXBPIRB3S03JsBlmy0V6xP8h0hwSiAJae8"
         }
       },
+      "x-go-package": "github.com/gotify/server/v3/model"
+    },
+    "ScheduledMessage": {
+      "description": "The ScheduledMessageExternal holds information about a message appointment\nthat was accepted but not yet delivered.",
+      "type": "object",
+      "title": "ScheduledMessageExternal Model",
+      "required": [
+        "id",
+        "cancelToken",
+        "appid",
+        "message",
+        "scheduledAt",
+        "status",
+        "createdAt"
+      ],
+      "properties": {
+        "appid": {
+          "description": "The application id that owns the appointment.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "ApplicationID",
+          "readOnly": true,
+          "example": 5
+        },
+        "cancelToken": {
+          "description": "The opaque revocable identity. Use it as the cancel token when revoking\nthe appointment. It is only meaningful together with the application\ntoken that created the appointment.",
+          "type": "string",
+          "x-go-name": "CancelToken",
+          "readOnly": true,
+          "example": "9a5c3f6e1d2b4c7a8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f"
+        },
+        "cancelledAt": {
+          "description": "The time the appointment was cancelled (present once cancelled).",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "CancelledAt",
+          "readOnly": true,
+          "example": "2026-12-09T10:00:00Z"
+        },
+        "createdAt": {
+          "description": "The time the appointment was created.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "CreatedAt",
+          "readOnly": true,
+          "example": "2026-12-08T08:00:00Z"
+        },
+        "extras": {
+          "description": "The extra data that will be sent along with the message.",
+          "type": "object",
+          "additionalProperties": {},
+          "x-go-name": "Extras",
+          "example": {
+            "home::appliances::thermostat::change_temperature": {
+              "temperature": 23
+            }
+          }
+        },
+        "id": {
+          "description": "The appointment id.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "ID",
+          "readOnly": true,
+          "example": 12
+        },
+        "message": {
+          "description": "The message that will be sent at the scheduled time. Markdown is allowed.",
+          "type": "string",
+          "x-go-name": "Message",
+          "example": "**Backup** was successfully finished."
+        },
+        "messageId": {
+          "description": "The id of the created message (present once sent).",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "MessageID",
+          "readOnly": true,
+          "example": 42
+        },
+        "priority": {
+          "description": "The priority of the scheduled message.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Priority",
+          "example": 2
+        },
+        "scheduledAt": {
+          "description": "The server-side execution time at which the message will be written and\npushed. This is the authoritative time; clients should not schedule\naround their own clock.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ScheduledAt",
+          "readOnly": true,
+          "example": "2026-12-14T09:00:00Z"
+        },
+        "sentAt": {
+          "description": "The time the message was actually delivered (present once sent).",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "SentAt",
+          "readOnly": true,
+          "example": "2026-12-14T09:00:01Z"
+        },
+        "status": {
+          "description": "The current appointment status: pending, sent or cancelled.",
+          "type": "string",
+          "x-go-name": "Status",
+          "readOnly": true,
+          "example": "pending"
+        },
+        "title": {
+          "description": "The title of the scheduled message.",
+          "type": "string",
+          "x-go-name": "Title",
+          "example": "Backup"
+        }
+      },
+      "x-go-name": "ScheduledMessageExternal",
       "x-go-package": "github.com/gotify/server/v3/model"
     },
     "SecurityUpdateAction": {

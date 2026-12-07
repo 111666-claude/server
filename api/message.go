@@ -37,6 +37,10 @@ type Notifier interface {
 type MessageAPI struct {
 	DB       MessageDatabase
 	Notifier Notifier
+	// Schedules handles optional one-shot scheduled sends. When nil, a request
+	// carrying a scheduled execution time fails with 500; the router always
+	// wires it in.
+	Schedules ScheduleService
 }
 
 type pagingParams struct {
@@ -361,8 +365,9 @@ func (a *MessageAPI) DeleteMessage(ctx *gin.Context) {
 //	    schema:
 //	        $ref: "#/definitions/Error"
 func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
-	message := model.CreateMessage{}
-	if err := ctx.Bind(&message); err != nil {
+	message, executeAt := bindCreateMessage(ctx)
+	if message == nil {
+		// Bind already aborted with a 400 (and the global error handler renders it).
 		return
 	}
 
@@ -383,7 +388,12 @@ func (a *MessageAPI) CreateMessage(ctx *gin.Context) {
 		app = fetchedApp
 	}
 
-	created, err := a.createMessage(app, &message)
+	if executeAt != nil {
+		a.createScheduledMessage(ctx, app, message, *executeAt)
+		return
+	}
+
+	created, err := a.createMessage(app, message)
 	if success := successOrAbort(ctx, 500, err); !success {
 		return
 	}
@@ -427,19 +437,7 @@ func toInternalMessage(msg *model.CreateMessage) *model.Message {
 }
 
 func toExternalMessage(msg *model.Message) *model.MessageExternal {
-	res := &model.MessageExternal{
-		ID:            msg.ID,
-		ApplicationID: msg.ApplicationID,
-		Message:       msg.Message,
-		Title:         msg.Title,
-		Priority:      &msg.Priority,
-		Date:          msg.Date,
-	}
-	if len(msg.Extras) != 0 {
-		res.Extras = make(map[string]any)
-		json.Unmarshal(msg.Extras, &res.Extras)
-	}
-	return res
+	return model.ToExternalMessage(msg)
 }
 
 func toExternalMessages(msg []*model.Message) []*model.MessageExternal {

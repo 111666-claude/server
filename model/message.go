@@ -99,4 +99,15 @@ type CreateMessage struct {
 	//
 	// example: {"home::appliances::thermostat::change_temperature":{"temperature":23},"home::appliances::lighting::on":{"brightness":15}}
 	Extras map[string]any `form:"-" query:"-" json:"extras,omitempty"`
+	// Optional server-side execution time for a one-shot scheduled send.
+	//
+	// When omitted (or null) the message is created and pushed immediately,
+	// exactly as before. When set to a future RFC3339 timestamp, the request
+	// only stores a single appointment (returned as a ScheduledMessage with a
+	// cancelToken); the message is written and pushed by the server at
+	// scheduledAt. Past timestamps are rejected. The time is interpreted by
+	// the server clock; prefer UTC.
+	//
+	// example: 2026-12-14T09:00:00Z
+	ScheduledAt *time.Time `form:"scheduledAt" query:"scheduledAt" json:"scheduledAt,omitempty"`
 }

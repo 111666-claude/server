@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -20,12 +21,56 @@ import (
 	gerror "github.com/gotify/server/v3/error"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/plugin"
+	"github.com/gotify/server/v3/schedule"
 	"github.com/gotify/server/v3/ui"
 	"github.com/rs/zerolog/log"
 )
 
+// Options configures optional runtime behavior of the gin router.
+type Options struct {
+	// Now is the clock used by the scheduled-message service. Defaults to
+	// time.Now. Tests inject a frozen or mutable clock here.
+	Now func() time.Time
+	// SchedulePollInterval is how often the background scheduler scans for
+	// due appointments. Defaults to schedule.DefaultPollInterval. Tests that
+	// drive Runtime.Scheduler.RunOnce directly may set it to a long interval.
+	SchedulePollInterval time.Duration
+}
+
+// Runtime exposes background services owned by the router. Mainly used by
+// tests to trigger deterministic scheduler passes.
+type Runtime struct {
+	Scheduler *schedule.Service
+}
+
+// scheduleAPIBridge adapts *schedule.Service to the api.ScheduleService
+// interface used by the message handlers.
+type scheduleAPIBridge struct {
+	svc *schedule.Service
+}
+
+func (b scheduleAPIBridge) CreateSchedule(app *model.Application, message *model.CreateMessage, executeAt time.Time) (*model.ScheduledMessage, error) {
+	return b.svc.Create(schedule.CreateInput{Application: app, Message: message, ExecuteAt: executeAt})
+}
+
+func (b scheduleAPIBridge) CancelSchedule(identity string, app *model.Application, userID uint) (*model.ScheduledMessage, error) {
+	return b.svc.Cancel(identity, app, userID)
+}
+
+func (b scheduleAPIBridge) GetSchedule(identity string, app *model.Application, userID uint) (*model.ScheduledMessage, error) {
+	return b.svc.Get(identity, app, userID)
+}
+
 // Create creates the gin engine with all routes.
 func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Configuration) (*gin.Engine, func()) {
+	g, _, close := CreateWithOptions(db, vInfo, conf, Options{})
+	return g, close
+}
+
+// CreateWithOptions creates the gin engine with all routes and returns the
+// runtime services plus a close function that stops background workers and
+// closes websocket connections.
+func CreateWithOptions(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Configuration, opts Options) (*gin.Engine, *Runtime, func()) {
 	g := gin.New()
 
 	g.RemoveExtraSlash = true
@@ -97,7 +142,25 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		LocalAuthEnabled: conf.LocalAuthEnabled,
 		CrossOrigin:      http.NewCrossOriginProtection(),
 	}
-	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db}
+	clockNow := opts.Now
+	if clockNow == nil {
+		clockNow = time.Now
+	}
+	scheduler := schedule.NewService(db, streamHandler)
+	scheduler.Now = clockNow
+
+	// Background one-shot appointment dispatcher. Its delivery uses an atomic
+	// claim transaction, so multiple instances or overlapping passes deliver
+	// each appointment exactly once. The context is cancelled by the returned
+	// close function (also used by tests to stop the worker).
+	scheduleCtx, cancelScheduler := context.WithCancel(context.Background())
+	pollInterval := opts.SchedulePollInterval
+	if pollInterval <= 0 {
+		pollInterval = schedule.DefaultPollInterval
+	}
+	go scheduler.Run(scheduleCtx, pollInterval)
+
+	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db, Schedules: scheduleAPIBridge{svc: scheduler}}
 	healthHandler := api.HealthAPI{DB: db}
 	clientHandler := api.ClientAPI{
 		DB:            db,
@@ -207,7 +270,16 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		})
 	})
 
-	g.Group("/").Use(authentication.RequireApplicationOrClient).POST("/message", messageHandler.CreateMessage)
+	appOrClient := g.Group("/").Use(authentication.RequireApplicationOrClient)
+	appOrClient.POST("/message", messageHandler.CreateMessage)
+	// Explicit scheduling endpoint: the same CreateMessage payload with an
+	// optional scheduledAt (or an alias such as executeAt).
+	appOrClient.POST("/message/scheduled", messageHandler.CreateMessage)
+	appOrClient.DELETE("/message/scheduled/:cancelToken", messageHandler.CancelScheduledMessage)
+	appOrClient.GET("/message/scheduled/:cancelToken", messageHandler.GetScheduledMessage)
+	// Dedicated resource path for clients that prefer the noun "scheduled-message".
+	appOrClient.DELETE("/scheduled-message/:cancelToken", messageHandler.CancelScheduledMessage)
+	appOrClient.GET("/scheduled-message/:cancelToken", messageHandler.GetScheduledMessage)
 
 	if conf.MCP.Enabled {
 		mcpHandler := api.NewMCP(&messageHandler, vInfo.Version)
@@ -269,7 +341,12 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		authAdmin.GET("/:id", userHandler.GetUserByID)
 		authAdmin.POST("/:id", userHandler.UpdateUserByID)
 	}
-	return g, streamHandler.Close
+	runtime := &Runtime{Scheduler: scheduler}
+	close := func() {
+		cancelScheduler()
+		streamHandler.Close()
+	}
+	return g, runtime, close
 }
 
 var tokenRegexp = regexp.MustCompile("token=[^&]+")

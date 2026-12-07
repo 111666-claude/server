@@ -57,6 +57,9 @@ func (d *GormDatabase) CreateApplication(application *model.Application) error {
 // DeleteApplicationByID deletes an application by its id.
 func (d *GormDatabase) DeleteApplicationByID(id uint) error {
 	d.DeleteMessagesByApplication(id)
+	if err := d.DeleteScheduledMessagesByApplication(id); err != nil {
+		return err
+	}
 	return d.DB.Where("id = ?", id).Delete(&model.Application{}).Error
 }
 
@@ -73,6 +76,26 @@ func (d *GormDatabase) GetApplicationsByUser(userID uint) ([]*model.Application,
 // UpdateApplication updates an application.
 func (d *GormDatabase) UpdateApplication(app *model.Application) error {
 	return d.updateExisting(app)
+}
+
+// RegenerateApplicationToken persists a rotated application token and cancels
+// all pending scheduled appointments of the application in a single
+// transaction. This makes token revocation invalidate outstanding appointments
+// atomically with the credential rotation.
+func (d *GormDatabase) RegenerateApplicationToken(app *model.Application, now time.Time) error {
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Select("*").Updates(app).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.ScheduledMessage{}).
+			Where("application_id = ? AND status = ?", app.ID, model.ScheduledStatusPending).
+			Updates(map[string]any{
+				"status":        model.ScheduledStatusCancelled,
+				"cancel_reason": model.ScheduledCancelReasonTokenRevoked,
+				"cancelled_at":  now,
+				"updated_at":    now,
+			}).Error
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
 }
 
 // UpdateApplicationTokenLastUsed updates the last used time of the application token.

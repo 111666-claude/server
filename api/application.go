@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gotify/server/v3/auth"
@@ -26,6 +27,10 @@ type ApplicationDatabase interface {
 	GetApplicationsByUser(userID uint) ([]*model.Application, error)
 	DeleteApplicationByID(id uint) error
 	UpdateApplication(application *model.Application) error
+	// RegenerateApplicationToken rotates the application token and atomically
+	// invalidates all pending scheduled appointments of the application, so a
+	// revoked token can never leave an appointment that still fires.
+	RegenerateApplicationToken(application *model.Application, now time.Time) error
 }
 
 // The ApplicationAPI provides handlers for managing applications.
@@ -352,14 +357,24 @@ func (a *ApplicationAPI) UpdateApplicationSecurity(ctx *gin.Context) {
 		action := model.SecurityUpdateAction{}
 		response := model.SecurityUpdateActionResponse{}
 		if err := ctx.Bind(&action); err == nil {
+			regenerated := false
 			if action.RegenerateToken {
 				tokenPublic, tokenPrivate := generateApplicationToken()
 				app.Token = tokenPublic
 				response.RegenerateToken = &model.RegenerateTokenResponse{
 					Token: tokenPrivate,
 				}
+				regenerated = true
 			}
-			if success := successOrAbort(ctx, 500, a.DB.UpdateApplication(app)); !success {
+			var updateErr error
+			if regenerated {
+				// Rotate the token and cancel pending appointments in one
+				// transaction: token revocation must invalidate schedules.
+				updateErr = a.DB.RegenerateApplicationToken(app, timeNow())
+			} else {
+				updateErr = a.DB.UpdateApplication(app)
+			}
+			if success := successOrAbort(ctx, 500, updateErr); !success {
 				return
 			}
 			ctx.JSON(200, response)
