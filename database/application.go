@@ -70,9 +70,23 @@ func (d *GormDatabase) GetApplicationsByUser(userID uint) ([]*model.Application,
 	return apps, err
 }
 
-// UpdateApplication updates an application.
+// UpdateApplication updates an application. Persisting the application and
+// enforcing its retention policy happen in one transaction under the
+// per-application retention lock, so lowering a count or byte limit immediately
+// removes the now-excess oldest messages using the same stable ordering as
+// the message-write path.
 func (d *GormDatabase) UpdateApplication(app *model.Application) error {
-	return d.updateExisting(app)
+	mu := d.appRetentionLock(app.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Select("*").Updates(app).Error; err != nil {
+			return err
+		}
+		_, err := PruneMessages(tx, app.ID, app.RetentionCount, app.RetentionMaxBytes)
+		return err
+	})
 }
 
 // UpdateApplicationTokenLastUsed updates the last used time of the application token.

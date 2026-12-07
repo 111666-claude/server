@@ -57,6 +57,21 @@ type ApplicationParams struct {
 	//
 	// example: a1
 	SortKey string `form:"sortKey" query:"sortKey" json:"sortKey"`
+	// The optional maximum number of messages to keep for this application.
+	// When more messages exist, the oldest ones (by date and id) are removed
+	// after each new message and when this policy is updated. Omit or send null
+	// for no count limit. Must be a positive integer when set.
+	//
+	// example: 100
+	RetentionCount *int `form:"retentionCount" query:"retentionCount" json:"retentionCount"`
+	// The optional maximum total size in bytes of the message bodies kept for
+	// this application. The oldest messages are removed until the sum of the
+	// message body lengths fits. Omit or send null for no byte limit. Both
+	// limits may be set; the stricter one wins. Must be a positive integer when
+	// set.
+	//
+	// example: 10485760
+	RetentionMaxBytes *int64 `form:"retentionMaxBytes" query:"retentionMaxBytes" json:"retentionMaxBytes"`
 }
 
 // CreateApplication creates an application and returns the access token.
@@ -98,15 +113,20 @@ func (a *ApplicationAPI) CreateApplication(ctx *gin.Context) {
 		if !validateSortKey(ctx, applicationParams.SortKey) {
 			return
 		}
+		if !validateRetentionParams(ctx, &applicationParams) {
+			return
+		}
 		tokenPublic, tokenPrivate := generateApplicationToken()
 		app := model.Application{
-			Name:            applicationParams.Name,
-			Description:     applicationParams.Description,
-			DefaultPriority: applicationParams.DefaultPriority,
-			SortKey:         applicationParams.SortKey,
-			Token:           tokenPublic,
-			UserID:          auth.GetUserID(ctx),
-			Internal:        false,
+			Name:              applicationParams.Name,
+			Description:       applicationParams.Description,
+			DefaultPriority:   applicationParams.DefaultPriority,
+			SortKey:           applicationParams.SortKey,
+			Token:             tokenPublic,
+			UserID:            auth.GetUserID(ctx),
+			Internal:          false,
+			RetentionCount:    applicationParams.RetentionCount,
+			RetentionMaxBytes: applicationParams.RetentionMaxBytes,
 		}
 
 		if err := a.DB.CreateApplication(&app); err != nil {
@@ -270,9 +290,14 @@ func (a *ApplicationAPI) UpdateApplication(ctx *gin.Context) {
 				if !validateSortKey(ctx, applicationParams.SortKey) {
 					return
 				}
+				if !validateRetentionParams(ctx, &applicationParams) {
+					return
+				}
 				app.Description = applicationParams.Description
 				app.Name = applicationParams.Name
 				app.DefaultPriority = applicationParams.DefaultPriority
+				app.RetentionCount = applicationParams.RetentionCount
+				app.RetentionMaxBytes = applicationParams.RetentionMaxBytes
 				if applicationParams.SortKey != "" {
 					app.SortKey = applicationParams.SortKey
 				}
@@ -612,6 +637,20 @@ func ValidApplicationImageExt(ext string) bool {
 func validateSortKey(ctx *gin.Context, sortKey string) bool {
 	if err := fracdex.ValidateOrderKey(sortKey); err != nil {
 		ctx.AbortWithError(400, err)
+		return false
+	}
+	return true
+}
+
+// validateRetentionParams rejects retention limits that cannot describe a
+// positive quota. A nil pointer means the dimension is unlimited.
+func validateRetentionParams(ctx *gin.Context, params *ApplicationParams) bool {
+	if params.RetentionCount != nil && *params.RetentionCount <= 0 {
+		ctx.AbortWithError(400, errors.New("retentionCount must be a positive integer or null"))
+		return false
+	}
+	if params.RetentionMaxBytes != nil && *params.RetentionMaxBytes <= 0 {
+		ctx.AbortWithError(400, errors.New("retentionMaxBytes must be a positive integer or null"))
 		return false
 	}
 	return true

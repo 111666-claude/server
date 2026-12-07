@@ -64,4 +64,25 @@ type Application struct {
 	// required: true
 	// example: a1
 	SortKey string `gorm:"type:bytes;uniqueIndex:uix_application_user_id_sort_key,priority:2,length:255" form:"sortKey" query:"sortKey" json:"sortKey"`
+	// RetentionCount is the optional maximum number of messages kept for this
+	// application. When the number of stored messages exceeds this value, the
+	// oldest messages (ordered by creation time and then id) are deleted after
+	// every new message and whenever the policy is updated.
+	//
+	// A nil pointer (or an omitted field) means no count limit.
+	//
+	// required: false
+	// example: 100
+	RetentionCount *int `gorm:"column:retention_count" form:"retentionCount" query:"retentionCount" json:"retentionCount,omitempty"`
+	// RetentionMaxBytes is the optional maximum total size in bytes of the
+	// message bodies (the Message field) kept for this application. When the
+	// sum exceeds this value, the oldest messages (ordered by creation time and
+	// then id) are deleted until the limit is satisfied.
+	//
+	// A nil pointer (or an omitted field) means no byte limit. Both limits can
+	// be combined; the stricter one wins.
+	//
+	// required: false
+	// example: 10485760
+	RetentionMaxBytes *int64 `gorm:"column:retention_max_bytes" form:"retentionMaxBytes" query:"retentionMaxBytes" json:"retentionMaxBytes,omitempty"`
 }

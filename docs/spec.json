@@ -2604,6 +2604,20 @@
           "x-go-name": "Name",
           "example": "Backup Server"
         },
+        "retentionCount": {
+          "description": "The optional maximum number of messages kept for this application.\nWhen more messages exist, the oldest ones (by creation time and then id) are\nremoved after each new message and when this policy is updated. Omit or send\nnull for no count limit. Must be a positive integer when set.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "RetentionCount",
+          "example": 100
+        },
+        "retentionMaxBytes": {
+          "description": "The optional maximum total size in bytes of the message bodies\n(the Message field) kept for this application. The oldest messages are removed\nuntil the sum of the message body lengths fits. Omit or send null for no byte\nlimit. Both limits may be set; the stricter one wins. Must be a positive\ninteger when set.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "RetentionMaxBytes",
+          "example": 10485760
+        },
         "sortKey": {
           "description": "The sort key of this application. Uses fractional indexing.",
           "type": "string",
@@ -2646,6 +2660,20 @@
           "type": "string",
           "x-go-name": "Name",
           "example": "Backup Server"
+        },
+        "retentionCount": {
+          "description": "The optional maximum number of messages kept for this application.\nWhen more messages exist, the oldest ones (by creation time and then id) are\nremoved after each new message and when this policy is updated. Omit or send\nnull for no count limit. Must be a positive integer when set.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "RetentionCount",
+          "example": 100
+        },
+        "retentionMaxBytes": {
+          "description": "The optional maximum total size in bytes of the message bodies\n(the Message field) kept for this application. The oldest messages are removed\nuntil the sum of the message body lengths fits. Omit or send null for no byte\nlimit. Both limits may be set; the stricter one wins. Must be a positive\ninteger when set.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "RetentionMaxBytes",
+          "example": 10485760
         },
         "sortKey": {
           "description": "The sortKey for the application. Uses fractional indexing.",

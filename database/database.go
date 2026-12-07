@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/gotify/server/v3/auth/password"
@@ -177,6 +178,12 @@ func createDirectoryIfSqlite(dialect, connection string) {
 // GormDatabase is a wrapper for the gorm framework.
 type GormDatabase struct {
 	DB *gorm.DB
+
+	// retentionLocks serializes the insert-plus-retention and policy-update
+	// plus-retention sequences per application within this process, so concurrent
+	// sends and policy changes cannot overshoot a retention limit.
+	retentionLockMu sync.Mutex
+	retentionLocks  map[uint]*sync.Mutex
 }
 
 // Close closes the gorm database connection.

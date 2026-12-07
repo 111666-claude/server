@@ -178,12 +178,27 @@ const Applications = observer(() => {
             {toUpdateApp != null && (
                 <UpdateApplicationDialog
                     fClose={() => setToUpdateApp(undefined)}
-                    fOnSubmit={(name, description, defaultPriority) =>
-                        appStore.update({...toUpdateApp, name, description, defaultPriority})
+                    fOnSubmit={(
+                        name,
+                        description,
+                        defaultPriority,
+                        retentionCount,
+                        retentionMaxBytes
+                    ) =>
+                        appStore.update({
+                            ...toUpdateApp,
+                            name,
+                            description,
+                            defaultPriority,
+                            retentionCount,
+                            retentionMaxBytes,
+                        })
                     }
                     initialDescription={toUpdateApp?.description}
                     initialName={toUpdateApp?.name}
                     initialDefaultPriority={toUpdateApp?.defaultPriority}
+                    initialRetentionCount={toUpdateApp?.retentionCount ?? null}
+                    initialRetentionMaxBytes={toUpdateApp?.retentionMaxBytes ?? null}
                 />
             )}
             {toRegenerateTokenApp != null && (

@@ -11,26 +11,58 @@ import React, {useState} from 'react';
 
 interface IProps {
     fClose: VoidFunction;
-    fOnSubmit: (name: string, description: string, defaultPriority: number) => Promise<void>;
+    fOnSubmit: (
+        name: string,
+        description: string,
+        defaultPriority: number,
+        retentionCount: number | null,
+        retentionMaxBytes: number | null
+    ) => Promise<void>;
     initialName: string;
     initialDescription: string;
     initialDefaultPriority: number;
+    initialRetentionCount?: number | null;
+    initialRetentionMaxBytes?: number | null;
 }
+
+// parseOptionalRetentionNumber turns an empty input into "unlimited" (null) and
+// keeps only positive integers; the server repeats the validation.
+const parseOptionalRetentionNumber = (raw: string): {value: number | null; invalid: boolean} => {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+        return {value: null, invalid: false};
+    }
+    const value = Number(trimmed);
+    if (!Number.isInteger(value) || value <= 0) {
+        return {value: null, invalid: true};
+    }
+    return {value, invalid: false};
+};
 
 export const UpdateApplicationDialog = ({
     initialName,
     initialDescription,
     initialDefaultPriority,
+    initialRetentionCount,
+    initialRetentionMaxBytes,
     fClose,
     fOnSubmit,
 }: IProps) => {
     const [name, setName] = useState(initialName);
     const [description, setDescription] = useState(initialDescription);
     const [defaultPriority, setDefaultPriority] = useState(initialDefaultPriority);
+    const [retentionCount, setRetentionCount] = useState(
+        initialRetentionCount != null ? String(initialRetentionCount) : ''
+    );
+    const [retentionMaxBytes, setRetentionMaxBytes] = useState(
+        initialRetentionMaxBytes != null ? String(initialRetentionMaxBytes) : ''
+    );
 
-    const submitEnabled = name.length !== 0;
+    const count = parseOptionalRetentionNumber(retentionCount);
+    const maxBytes = parseOptionalRetentionNumber(retentionMaxBytes);
+    const submitEnabled = name.length !== 0 && !count.invalid && !maxBytes.invalid;
     const submitAndClose = async () => {
-        await fOnSubmit(name, description, defaultPriority);
+        await fOnSubmit(name, description, defaultPriority, count.value, maxBytes.value);
         fClose();
     };
 
@@ -64,6 +96,36 @@ export const UpdateApplicationDialog = ({
                     label="Default Priority"
                     value={defaultPriority}
                     onChange={(e) => setDefaultPriority(e)}
+                    fullWidth
+                />
+                <TextField
+                    margin="dense"
+                    className="retention-count"
+                    label="Message retention count"
+                    type="number"
+                    helperText={
+                        count.invalid
+                            ? 'Must be a positive integer'
+                            : 'Keep only the newest N messages. Empty means unlimited.'
+                    }
+                    error={count.invalid}
+                    value={retentionCount}
+                    onChange={(e) => setRetentionCount(e.target.value)}
+                    fullWidth
+                />
+                <TextField
+                    margin="dense"
+                    className="retention-max-bytes"
+                    label="Message retention max total bytes"
+                    type="number"
+                    helperText={
+                        maxBytes.invalid
+                            ? 'Must be a positive integer'
+                            : 'Delete oldest messages until the total body size fits. Empty means unlimited.'
+                    }
+                    error={maxBytes.invalid}
+                    value={retentionMaxBytes}
+                    onChange={(e) => setRetentionMaxBytes(e.target.value)}
                     fullWidth
                 />
             </DialogContent>

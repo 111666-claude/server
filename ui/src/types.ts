@@ -7,6 +7,8 @@ export interface IApplication {
     image: string;
     internal: boolean;
     defaultPriority: number;
+    retentionCount?: number | null;
+    retentionMaxBytes?: number | null;
     lastUsed: string | null;
     createdAt: string;
 }

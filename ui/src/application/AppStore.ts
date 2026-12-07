@@ -86,7 +86,13 @@ export class AppStore extends BaseStore<IApplication> {
         ...app
     }: Pick<
         IApplication,
-        'id' | 'name' | 'description' | 'defaultPriority' | 'sortKey'
+        | 'id'
+        | 'name'
+        | 'description'
+        | 'defaultPriority'
+        | 'sortKey'
+        | 'retentionCount'
+        | 'retentionMaxBytes'
     >): Promise<void> => {
         await axios.put(`${config.get('url')}application/${id}`, app);
         await this.refresh();
@@ -97,12 +103,16 @@ export class AppStore extends BaseStore<IApplication> {
     public create = async (
         name: string,
         description: string,
-        defaultPriority: number
+        defaultPriority: number,
+        retentionCount: number | null,
+        retentionMaxBytes: number | null
     ): Promise<string> => {
         const response = await axios.post(`${config.get('url')}application`, {
             name,
             description,
             defaultPriority,
+            retentionCount,
+            retentionMaxBytes,
         });
         await this.refresh();
         this.snack('Application created');

@@ -405,6 +405,15 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 	if err := a.DB.CreateMessage(msgInternal); err != nil {
 		return nil, err
 	}
+	// CreateMessage already enforced the application retention policy in the
+	// same transaction. A policy tighter than a single message can remove the
+	// just-created row; never push such a message to the live stream, because
+	// list and pagination endpoints can no longer return it.
+	if stored, err := a.DB.GetMessageByID(msgInternal.ID); err != nil {
+		return nil, err
+	} else if stored == nil {
+		return toExternalMessage(msgInternal), nil
+	}
 	a.Notifier.Notify(app.UserID, toExternalMessage(msgInternal))
 	return toExternalMessage(msgInternal), nil
 }

@@ -18,9 +18,23 @@ func (d *GormDatabase) GetMessageByID(id uint) (*model.Message, error) {
 	return nil, err
 }
 
-// CreateMessage creates a message.
+// CreateMessage creates a message. After the insert, the application's
+// retention policy (optional count and total-byte limits) is enforced in the
+// same transaction: the oldest messages are removed stably by date and id.
+// The per-application lock serializes concurrent sends so that parallel
+// inserts cannot overshoot the configured limits.
 func (d *GormDatabase) CreateMessage(message *model.Message) error {
-	return d.DB.Create(message).Error
+	mu := d.appRetentionLock(message.ApplicationID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(message).Error; err != nil {
+			return err
+		}
+		_, err := d.enforceApplicationRetention(tx, message.ApplicationID)
+		return err
+	})
 }
 
 // GetMessagesByUser returns all messages from a user.
