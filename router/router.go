@@ -103,6 +103,7 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		DB:            db,
 		ImageDir:      conf.UploadedImagesDir,
 		NotifyDeleted: streamHandler.NotifyDeletedClient,
+		ClientUpdated: streamHandler.UpdateClientConfig,
 	}
 	applicationHandler := api.ApplicationAPI{
 		DB:       db,

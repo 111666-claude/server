@@ -8,12 +8,24 @@ import DialogTitle from '@mui/material/DialogTitle';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import {NumberField} from '../common/NumberField';
+import {IQuietHours} from '../types';
+import {
+    defaultQuietHoursForm,
+    QuietHoursFields,
+    QuietHoursFormValue,
+    toQuietHoursPayload,
+} from './QuietHoursFields';
 
 interface IProps {
     fClose: VoidFunction;
-    fOnSubmit: (name: string, expiresAfterInactivitySeconds: number) => Promise<void>;
+    fOnSubmit: (
+        name: string,
+        expiresAfterInactivitySeconds: number,
+        quiet: IQuietHours
+    ) => Promise<void>;
     initialName: string;
     initialExpiresAfterInactivitySeconds: number;
+    initialQuiet?: IQuietHours;
 }
 
 const UpdateClientDialog = ({
@@ -21,13 +33,19 @@ const UpdateClientDialog = ({
     fOnSubmit,
     initialName = '',
     initialExpiresAfterInactivitySeconds,
+    initialQuiet,
 }: IProps) => {
     const [name, setName] = useState(initialName);
     const [expiresAfter, setExpiresAfter] = useState(initialExpiresAfterInactivitySeconds);
+    const [quiet, setQuiet] = useState<QuietHoursFormValue>(defaultQuietHoursForm(initialQuiet));
 
     const submitEnabled = name.length !== 0;
     const submitAndClose = async () => {
-        await fOnSubmit(name, Math.max(0, expiresAfter));
+        await fOnSubmit(
+            name,
+            Math.max(0, expiresAfter),
+            toQuietHoursPayload(quiet)
+        );
         fClose();
     };
 
@@ -57,6 +75,7 @@ const UpdateClientDialog = ({
                     onChange={(value) => setExpiresAfter(value)}
                     fullWidth
                 />
+                <QuietHoursFields value={quiet} onChange={setQuiet} />
             </DialogContent>
             <DialogActions>
                 <Button onClick={fClose}>Cancel</Button>

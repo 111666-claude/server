@@ -98,12 +98,22 @@ const Clients = observer(() => {
             {toUpdateClient != null && (
                 <UpdateClientDialog
                     fClose={() => setToUpdateClient(undefined)}
-                    fOnSubmit={(name, expiresAfterInactivitySeconds) =>
-                        clientStore.update(toUpdateClient.id, name, expiresAfterInactivitySeconds)
+                    fOnSubmit={(name, expiresAfterInactivitySeconds, quiet) =>
+                        clientStore.update(toUpdateClient.id, name, expiresAfterInactivitySeconds, quiet)
                     }
                     initialName={toUpdateClient.name}
                     initialExpiresAfterInactivitySeconds={
                         toUpdateClient.expiresAfterInactivitySeconds
+                    }
+                    initialQuiet={
+                        toUpdateClient.quietStart
+                            ? {
+                                  quietStart: toUpdateClient.quietStart ?? '',
+                                  quietEnd: toUpdateClient.quietEnd ?? '',
+                                  quietPriority: toUpdateClient.quietPriority ?? 0,
+                                  quietTimezone: toUpdateClient.quietTimezone ?? '',
+                              }
+                            : undefined
                     }
                 />
             )}

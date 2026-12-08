@@ -50,6 +50,34 @@ type Client struct {
 	// read only: true
 	// example: 2019-01-01T00:00:00Z
 	ExpiresAt *time.Time `gorm:"index" json:"expiresAt,omitempty"`
+	// The start of the optional daily quiet window as a 24-hour "HH:MM" value,
+	// evaluated in QuietTimezone (or the server local timezone when empty).
+	// When QuietStart is later than QuietEnd the window crosses midnight.
+	// Empty together with QuietEnd disables the quiet window; legacy clients
+	// without these fields keep receiving every message immediately.
+	//
+	// example: 22:00
+	QuietStart string `gorm:"type:varchar(5);not null;default:''" form:"quietStart" query:"quietStart" json:"quietStart,omitempty"`
+	// The end of the optional daily quiet window as a 24-hour "HH:MM" value.
+	// The window is half-open: it is active from QuietStart (inclusive) until
+	// QuietEnd (exclusive).
+	//
+	// example: 08:00
+	QuietEnd string `gorm:"type:varchar(5);not null;default:''" form:"quietEnd" query:"quietEnd" json:"quietEnd,omitempty"`
+	// The minimum message priority (inclusive) that bypasses the quiet window.
+	// While the window is active, messages with a lower priority are still stored
+	// but are not pushed in real time to this client; messages with priority
+	// greater than or equal to this value (urgent alerts) are pushed as usual.
+	//
+	// example: 4
+	QuietPriority int `gorm:"not null;default:0" form:"quietPriority" query:"quietPriority" json:"quietPriority,omitempty"`
+	// The IANA timezone used to evaluate the quiet window (for example
+	// "Asia/Shanghai" or "UTC"). Empty means the server's local timezone.
+	// The client device timezone is never used; all decisions are made
+	// server-side.
+	//
+	// example: Asia/Shanghai
+	QuietTimezone string `gorm:"type:varchar(64);not null;default:''" form:"quietTimezone" query:"quietTimezone" json:"quietTimezone,omitempty"`
 }
 
 func (c *Client) PopulateExpiresAt() {

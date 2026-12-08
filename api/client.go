@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -26,6 +27,10 @@ type ClientAPI struct {
 	DB            ClientDatabase
 	ImageDir      string
 	NotifyDeleted func(uint, string)
+	// ClientUpdated, when set, is called after a client configuration was
+	// updated so that connected websocket streams can pick up the new settings
+	// (for example a changed quiet window) without waiting for a reconnect.
+	ClientUpdated func(client *model.Client)
 }
 
 // Client Params Model
@@ -44,6 +49,55 @@ type ClientParams struct {
 	//
 	// example: 2592000
 	ExpiresAfterInactivitySeconds *uint `form:"expiresAfterInactivitySeconds" query:"expiresAfterInactivitySeconds" json:"expiresAfterInactivitySeconds"`
+	// The start of the optional daily quiet window as a 24-hour "HH:MM" value,
+	// evaluated in quietTimezone (or the server local timezone). A start later
+	// than quietEnd means the window crosses midnight. Both quietStart and
+	// quietEnd must be provided to enable the window; sending empty strings
+	// disables it. Omitted fields keep the current value on update.
+	//
+	// example: 22:00
+	QuietStart *string `form:"quietStart" query:"quietStart" json:"quietStart"`
+	// The end of the optional daily quiet window as a 24-hour "HH:MM" value.
+	//
+	// example: 08:00
+	QuietEnd *string `form:"quietEnd" query:"quietEnd" json:"quietEnd"`
+	// The inclusive minimum message priority that bypasses the quiet window.
+	// Inside an active window messages with a lower priority are stored but
+	// not pushed in real time to this client; messages with priority greater
+	// than or equal to this value are pushed as urgent alerts.
+	//
+	// example: 4
+	QuietPriority *int `form:"quietPriority" query:"quietPriority" json:"quietPriority"`
+	// The IANA timezone used to evaluate the quiet window, e.g. "Asia/Shanghai"
+	// or "UTC". Empty uses the server local timezone. The decision is always
+	// made by the server, never by the client device timezone.
+	//
+	// example: Asia/Shanghai
+	QuietTimezone *string `form:"quietTimezone" query:"quietTimezone" json:"quietTimezone"`
+}
+
+// applyQuietParams copies the supplied quiet-window parameters onto the client
+// and validates the resulting configuration. Pointer fields that are nil are
+// left unchanged (partial update); a non-nil pointer, including an empty string,
+// overwrites the stored value.
+func applyQuietParams(client *model.Client, params *ClientParams) error {
+	if params.QuietStart != nil {
+		client.QuietStart = strings.TrimSpace(*params.QuietStart)
+	}
+	if params.QuietEnd != nil {
+		client.QuietEnd = strings.TrimSpace(*params.QuietEnd)
+	}
+	if params.QuietPriority != nil {
+		if *params.QuietPriority < 0 {
+			return errors.New("quietPriority must be greater than or equal to 0")
+		}
+		client.QuietPriority = *params.QuietPriority
+	}
+	if params.QuietTimezone != nil {
+		client.QuietTimezone = strings.TrimSpace(*params.QuietTimezone)
+	}
+	_, err := client.QuietWindow()
+	return err
 }
 
 // UpdateClient updates a client by its id.
@@ -102,9 +156,16 @@ func (a *ClientAPI) UpdateClient(ctx *gin.Context) {
 				if newValues.ExpiresAfterInactivitySeconds != nil {
 					client.ExpiresAfterInactivitySeconds = *newValues.ExpiresAfterInactivitySeconds
 				}
+				if err := applyQuietParams(client, &newValues); err != nil {
+					ctx.AbortWithError(400, err)
+					return
+				}
 
 				if success := successOrAbort(ctx, 500, a.DB.UpdateClient(client)); !success {
 					return
+				}
+				if a.ClientUpdated != nil {
+					a.ClientUpdated(client)
 				}
 				sanitizeClient(client, time.Now())
 				ctx.JSON(200, client)
@@ -159,6 +220,10 @@ func (a *ClientAPI) CreateClient(ctx *gin.Context) {
 		}
 		if clientParams.ExpiresAfterInactivitySeconds != nil {
 			client.ExpiresAfterInactivitySeconds = *clientParams.ExpiresAfterInactivitySeconds
+		}
+		if err := applyQuietParams(&client, &clientParams); err != nil {
+			ctx.AbortWithError(400, err)
+			return
 		}
 
 		if success := successOrAbort(ctx, 500, a.DB.CreateClient(&client)); !success {

@@ -3,7 +3,7 @@ import axios from 'axios';
 import * as config from '../config';
 import {action} from 'mobx';
 import {SnackReporter} from '../snack/SnackManager';
-import {IClient} from '../types';
+import {IClient, IQuietHours} from '../types';
 
 export class ClientStore extends BaseStore<IClient> {
     public constructor(private readonly snack: SnackReporter) {
@@ -23,11 +23,13 @@ export class ClientStore extends BaseStore<IClient> {
     public update = async (
         id: number,
         name: string,
-        expiresAfterInactivitySeconds: number
+        expiresAfterInactivitySeconds: number,
+        quiet?: IQuietHours
     ): Promise<void> => {
         await axios.put(`${config.get('url')}client/${id}`, {
             name,
             expiresAfterInactivitySeconds,
+            ...(quiet ?? {}),
         });
         await this.refresh();
         this.snack('Client updated');
@@ -36,19 +38,25 @@ export class ClientStore extends BaseStore<IClient> {
     @action
     public createNoNotifcation = async (
         name: string,
-        expiresAfterInactivitySeconds = 0
+        expiresAfterInactivitySeconds = 0,
+        quiet?: IQuietHours
     ): Promise<IClient> => {
         const client = await axios.post(`${config.get('url')}client`, {
             name,
             expiresAfterInactivitySeconds,
+            ...(quiet ?? {}),
         });
         await this.refresh();
         return client.data;
     };
 
     @action
-    public create = async (name: string, expiresAfterInactivitySeconds = 0): Promise<string> => {
-        const client = await this.createNoNotifcation(name, expiresAfterInactivitySeconds);
+    public create = async (
+        name: string,
+        expiresAfterInactivitySeconds = 0,
+        quiet?: IQuietHours
+    ): Promise<string> => {
+        const client = await this.createNoNotifcation(name, expiresAfterInactivitySeconds, quiet);
         this.snack('Client added');
         return client.token;
     };

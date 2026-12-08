@@ -13,6 +13,7 @@ import (
 	"github.com/gotify/server/v3/auth"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/model"
+	"github.com/rs/zerolog/log"
 )
 
 // The API provides a handler for a WebSocket stream API.
@@ -22,6 +23,9 @@ type API struct {
 	pingPeriod  time.Duration
 	pongTimeout time.Duration
 	upgrader    *websocket.Upgrader
+	// nowFn is the server-side clock used for quiet-window evaluation. It
+	// defaults to time.Now and is only overridden by tests.
+	nowFn func() time.Time
 }
 
 // New creates a new instance of API.
@@ -34,6 +38,35 @@ func New(pingPeriod, pongTimeout time.Duration, allowedWebSocketOrigins []string
 		pingPeriod:  pingPeriod,
 		pongTimeout: pingPeriod + pongTimeout,
 		upgrader:    newUpgrader(allowedWebSocketOrigins),
+		nowFn:       time.Now,
+	}
+}
+
+// now returns the current server time used for quiet-window delivery decisions.
+func (a *API) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+// UpdateClientConfig refreshes the quiet-window snapshot of every connection
+// registered with the given client token. It is called after a client is
+// updated through the API; newly established connections always load the
+// current configuration from the database during authentication.
+func (a *API) UpdateClientConfig(client *model.Client) {
+	window, err := client.QuietWindow()
+	if err != nil {
+		log.Warn().Err(err).Uint("client_id", client.ID).Str("token", client.Token).
+			Msg("Ignoring invalid quiet window configuration update")
+		return
+	}
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	for _, c := range a.clients[client.UserID] {
+		if c.token == client.Token {
+			c.quiet = window
+		}
 	}
 }
 
@@ -80,11 +113,25 @@ func (a *API) NotifyDeletedClient(userID uint, token string) {
 }
 
 // Notify notifies the clients with the given userID that a new messages was created.
+//
+// Quiet windows are evaluated per connected client token using the server clock:
+// messages that fall below the client's priority exception while its window is
+// active are skipped on the real-time stream. They have already been persisted
+// by the caller and remain available through the history API. Clients without a
+// configured window (including all legacy tokens) receive every message.
 func (a *API) Notify(userID uint, msg *model.MessageExternal) {
 	a.lock.RLock()
 	defer a.lock.RUnlock()
 	if clients, ok := a.clients[userID]; ok {
+		now := a.now()
+		priority := 0
+		if msg.Priority != nil {
+			priority = *msg.Priority
+		}
 		for _, c := range clients {
+			if !c.quiet.AllowsRealTimePush(priority, now) {
+				continue
+			}
 			select {
 			case c.write <- msg:
 			case <-c.closed:
@@ -151,10 +198,21 @@ func (a *API) Handle(ctx *gin.Context) {
 	}
 
 	var token string
+	quiet := model.QuietWindow{}
 	if c := auth.GetClient(ctx); c != nil {
 		token = c.Token
+		// The authenticated client was loaded from the database for this
+		// handshake, so reconnects always evaluate the current server-side
+		// configuration. An invalid stored configuration fails open to
+		// immediate delivery and is logged.
+		window, err := c.QuietWindow()
+		if err != nil {
+			log.Warn().Err(err).Uint("client_id", c.ID).Msg("Invalid quiet window configuration for connected client; pushing all messages")
+		} else {
+			quiet = window
+		}
 	}
-	client := newClient(conn, auth.GetUserID(ctx), token, a.remove)
+	client := newClient(conn, auth.GetUserID(ctx), token, quiet, a.remove)
 	a.register(client)
 	go client.startReading(a.pongTimeout)
 	go client.startWriteHandler(a.pingPeriod)

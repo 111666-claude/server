@@ -20,6 +20,17 @@ export interface IClient {
     createdAt: string;
     expiresAfterInactivitySeconds: number;
     expiresAt: string | null;
+    quietStart?: string;
+    quietEnd?: string;
+    quietPriority?: number;
+    quietTimezone?: string;
+}
+
+export interface IQuietHours {
+    quietStart: string;
+    quietEnd: string;
+    quietPriority: number;
+    quietTimezone: string;
 }
 
 export interface IPlugin {
