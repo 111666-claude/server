@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -14,8 +16,17 @@ import (
 	"github.com/gotify/server/v3/test"
 	"github.com/gotify/server/v3/test/testdb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gorm.io/gorm"
 )
+
+func mustApp(t *testing.T, db *testdb.Database, token string) *model.Application {
+	app, err := db.GetApplicationByToken(token)
+	require.NoError(t, err)
+	require.NotNil(t, app)
+	return app
+}
 
 func TestMessageSuite(t *testing.T) {
 	suite.Run(t, new(MessageSuite))
@@ -28,6 +39,7 @@ type MessageSuite struct {
 	ctx             *gin.Context
 	recorder        *httptest.ResponseRecorder
 	notifiedMessage *model.MessageExternal
+	notifiedBatch   []*model.MessageExternal
 }
 
 func (s *MessageSuite) BeforeTest(suiteName, testName string) {
@@ -37,6 +49,7 @@ func (s *MessageSuite) BeforeTest(suiteName, testName string) {
 	s.ctx.Request = httptest.NewRequest("GET", "/irrelevant", nil)
 	s.db = testdb.NewDB(s.T())
 	s.notifiedMessage = nil
+	s.notifiedBatch = nil
 	s.a = &MessageAPI{DB: s.db, Notifier: s}
 }
 
@@ -46,6 +59,7 @@ func (s *MessageSuite) AfterTest(string, string) {
 
 func (s *MessageSuite) Notify(userID uint, msg *model.MessageExternal) {
 	s.notifiedMessage = msg
+	s.notifiedBatch = append(s.notifiedBatch, msg)
 }
 
 func (s *MessageSuite) Test_ensureCorrectJsonRepresentation() {
@@ -647,6 +661,259 @@ func (s *MessageSuite) Test_CreateMessage_appToken_ignoresBodyAppId() {
 		assert.Empty(s.T(), msgs7)
 	}
 	assert.Equal(s.T(), 200, s.recorder.Code)
+}
+
+func (s *MessageSuite) Test_CreateMessages_happyPath_storesInOrderAndNotifiesInOrder() {
+	t, _ := time.Parse("2006/01/02", "2017/01/02")
+	timeNow = func() time.Time { return t }
+	defer func() { timeNow = time.Now }()
+
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithTokenAndName(8, "app-token", "Application name"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{
+		"key": "alert-run-1",
+		"messages": [
+			{"title": "first", "message": "m1", "priority": 1, "extras": {"gotify::test": {"int": 1}}},
+			{"message": "m2"},
+			{"title": "third", "message": "m3", "priority": 5}
+		]
+	}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 200, s.recorder.Code)
+	msgs, err := s.db.GetMessagesByApplication(8)
+	assert.NoError(s.T(), err)
+	assert.Len(s.T(), msgs, 3)
+	// IDs are assigned in input order and are consecutive.
+	assert.Equal(s.T(), uint(1), msgs[2].ID)
+	assert.Equal(s.T(), uint(2), msgs[1].ID)
+	assert.Equal(s.T(), uint(3), msgs[0].ID)
+
+	expected := &model.MessageBatch{
+		Key: "alert-run-1",
+		Messages: []*model.MessageExternal{
+			{ID: 1, ApplicationID: 8, Title: "first", Message: "m1", Priority: intPtr(1), Date: t, Extras: map[string]any{"gotify::test": map[string]any{"int": float64(1)}}},
+			{ID: 2, ApplicationID: 8, Title: "Application name", Message: "m2", Priority: intPtr(0), Date: t},
+			{ID: 3, ApplicationID: 8, Title: "third", Message: "m3", Priority: intPtr(5), Date: t},
+		},
+	}
+	actual := &model.MessageBatch{}
+	assert.NoError(s.T(), json.Unmarshal(s.recorder.Body.Bytes(), actual))
+	assert.Equal(s.T(), expected, actual)
+	assert.False(s.T(), actual.Replayed)
+
+	// Notifications follow the request order and carry the same IDs.
+	assert.Len(s.T(), s.notifiedBatch, 3)
+	assert.Equal(s.T(), uint(1), s.notifiedBatch[0].ID)
+	assert.Equal(s.T(), uint(2), s.notifiedBatch[1].ID)
+	assert.Equal(s.T(), uint(3), s.notifiedBatch[2].ID)
+	assert.Equal(s.T(), "m1", s.notifiedBatch[0].Message)
+	assert.Equal(s.T(), "m2", s.notifiedBatch[1].Message)
+	assert.Equal(s.T(), "m3", s.notifiedBatch[2].Message)
+}
+
+func (s *MessageSuite) Test_CreateMessages_secondMessageInvalid_rejectsWholeBatch() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{
+		"messages": [
+			{"title": "first", "message": "m1"},
+			{"title": "second without message"},
+			{"title": "third", "message": "m3"}
+		]
+	}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 400, s.recorder.Code)
+	// Nothing is stored and nothing is pushed when any message is invalid.
+	if msgs, err := s.db.GetMessagesByApplication(8); assert.NoError(s.T(), err) {
+		assert.Empty(s.T(), msgs)
+	}
+	assert.Empty(s.T(), s.notifiedBatch)
+}
+
+func (s *MessageSuite) Test_CreateMessages_emptyBatch_isRejected() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{"messages": []}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 400, s.recorder.Code)
+	assert.Empty(s.T(), s.notifiedBatch)
+}
+
+func (s *MessageSuite) Test_CreateMessages_exceedingLimit_isRejected() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	entries := make([]string, MaxBatchMessages+1)
+	for i := range entries {
+		entries[i] = `{"message":"m"}`
+	}
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{"messages":[`+strings.Join(entries, ",")+`]}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 400, s.recorder.Code)
+	if msgs, err := s.db.GetMessagesByApplication(8); assert.NoError(s.T(), err) {
+		assert.Empty(s.T(), msgs)
+	}
+	assert.Empty(s.T(), s.notifiedBatch)
+}
+
+func (s *MessageSuite) Test_CreateMessages_databaseFailure_leavesNoMessagesAndNoStream() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	failingDB := &failingBatchDatabase{Database: s.db, failAfter: 2}
+	s.a = &MessageAPI{DB: failingDB, Notifier: s}
+
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{
+		"messages": [
+			{"message": "m1"},
+			{"message": "m2"},
+			{"message": "m3"}
+		]
+	}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 500, s.recorder.Code)
+	// The transaction must have rolled back even though two rows were inserted.
+	if msgs, err := s.db.GetMessagesByApplication(8); assert.NoError(s.T(), err) {
+		assert.Empty(s.T(), msgs)
+	}
+	assert.Empty(s.T(), s.notifiedBatch)
+}
+
+func (s *MessageSuite) Test_CreateMessages_retryWithKey_replaysWithoutDuplicates() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	body := `{
+		"key": "dedupe-key",
+		"messages": [
+			{"message": "m1"},
+			{"message": "m2"}
+		]
+	}`
+
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(body))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+	assert.Equal(s.T(), 200, s.recorder.Code)
+
+	first := &model.MessageBatch{}
+	assert.NoError(s.T(), json.Unmarshal(s.recorder.Body.Bytes(), first))
+	assert.False(s.T(), first.Replayed)
+	assert.Len(s.T(), first.Messages, 2)
+	firstIDs := []uint{first.Messages[0].ID, first.Messages[1].ID}
+
+	// Retry the exact same request with the same idempotency key.
+	s.recorder = httptest.NewRecorder()
+	s.ctx, _ = gin.CreateTestContext(s.recorder)
+	auth.RegisterApplication(s.ctx, mustApp(s.T(), s.db, "app-token"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(body))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 200, s.recorder.Code)
+	replayed := &model.MessageBatch{}
+	assert.NoError(s.T(), json.Unmarshal(s.recorder.Body.Bytes(), replayed))
+	assert.True(s.T(), replayed.Replayed)
+	assert.Equal(s.T(), firstIDs, []uint{replayed.Messages[0].ID, replayed.Messages[1].ID})
+
+	// Still only the original two messages and only the first batch notified.
+	if msgs, err := s.db.GetMessagesByApplication(8); assert.NoError(s.T(), err) {
+		assert.Len(s.T(), msgs, 2)
+	}
+	assert.Len(s.T(), s.notifiedBatch, 2)
+}
+
+func (s *MessageSuite) Test_CreateMessages_sameKeyDifferentApplication_isNotReplayed() {
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(8, "app-token"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{"key":"shared","messages":[{"message":"m1"}]}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+	assert.Equal(s.T(), 200, s.recorder.Code)
+
+	// Another application reusing the same key gets its own batch.
+	auth.RegisterApplication(s.ctx, s.db.User(4).NewAppWithToken(9, "other-app-token"))
+	s.recorder = httptest.NewRecorder()
+	s.ctx, _ = gin.CreateTestContext(s.recorder)
+	auth.RegisterApplication(s.ctx, mustApp(s.T(), s.db, "other-app-token"))
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{"key":"shared","messages":[{"message":"m2"}]}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 200, s.recorder.Code)
+	replayed := &model.MessageBatch{}
+	assert.NoError(s.T(), json.Unmarshal(s.recorder.Body.Bytes(), replayed))
+	assert.False(s.T(), replayed.Replayed)
+	if msgs, err := s.db.GetMessagesByApplication(9); assert.NoError(s.T(), err) {
+		assert.Len(s.T(), msgs, 1)
+	}
+}
+
+func (s *MessageSuite) Test_CreateMessages_clientToken_mixedAppIds_isRejected() {
+	user := s.db.User(4)
+	user.NewAppWithToken(7, "app-token-7")
+	user.NewAppWithToken(8, "app-token-8")
+	auth.RegisterClient(s.ctx, user.NewClientWithToken(1, "client-token"))
+
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{
+		"messages": [
+			{"appid": 7, "message": "m1"},
+			{"appid": 8, "message": "m2"}
+		]
+	}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 400, s.recorder.Code)
+	s.db.AssertMessageNotExist(1, 2)
+	assert.Empty(s.T(), s.notifiedBatch)
+}
+
+func (s *MessageSuite) Test_CreateMessages_clientToken_usesBodyAppId() {
+	user := s.db.User(4)
+	user.NewAppWithToken(7, "app-token-7")
+	auth.RegisterClient(s.ctx, user.NewClientWithToken(1, "client-token"))
+
+	s.ctx.Request = httptest.NewRequest("POST", "/message/batch", strings.NewReader(`{
+		"messages": [
+			{"appid": 7, "message": "m1"},
+			{"appid": 7, "message": "m2"}
+		]
+	}`))
+	s.ctx.Request.Header.Set("Content-Type", "application/json")
+	s.a.CreateMessages(s.ctx)
+
+	assert.Equal(s.T(), 200, s.recorder.Code)
+	if msgs, err := s.db.GetMessagesByApplication(7); assert.NoError(s.T(), err) {
+		assert.Len(s.T(), msgs, 2)
+	}
+	assert.Len(s.T(), s.notifiedBatch, 2)
+}
+
+// failingBatchDatabase wraps the real database and aborts the batch
+// transaction after failAfter messages have been created inside it.
+type failingBatchDatabase struct {
+	*testdb.Database
+	failAfter int
+}
+
+func (f *failingBatchDatabase) CreateMessages(messages []*model.Message, record *model.MessageBatchRecord, buildSnapshot func(created []*model.Message) ([]byte, error)) error {
+	return f.DB.Transaction(func(tx *gorm.DB) error {
+		for i, msg := range messages {
+			if i >= f.failAfter {
+				return errors.New("injected failure during batch insert")
+			}
+			if err := tx.Create(msg).Error; err != nil {
+				return err
+			}
+		}
+		return errors.New("injected failure before commit")
+	})
 }
 
 func (s *MessageSuite) withURL(scheme, host, path, query string) {

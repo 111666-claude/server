@@ -1,6 +1,8 @@
 package database
 
 import (
+	"database/sql"
+
 	"github.com/gotify/server/v3/model"
 	"gorm.io/gorm"
 )
@@ -21,6 +23,50 @@ func (d *GormDatabase) GetMessageByID(id uint) (*model.Message, error) {
 // CreateMessage creates a message.
 func (d *GormDatabase) CreateMessage(message *model.Message) error {
 	return d.DB.Create(message).Error
+}
+
+// GetMessageBatch returns the idempotency record for the given application and
+// key or nil when no batch was stored with that key.
+func (d *GormDatabase) GetMessageBatch(applicationID uint, key string) (*model.MessageBatchRecord, error) {
+	record := new(model.MessageBatchRecord)
+	err := d.DB.Where("application_id = ? AND idempotency_key = ?", applicationID, key).Find(record).Error
+	if err == gorm.ErrRecordNotFound {
+		err = nil
+	}
+	if record.ID != 0 {
+		return record, err
+	}
+	return nil, err
+}
+
+// CreateMessages stores all messages in a single transaction. The messages keep
+// their input order and receive their generated IDs. When record is non-nil it
+// is created in the same transaction; buildSnapshot is called after the message
+// IDs are assigned and its result is persisted as the replay response. Any error
+// rolls back every message and the batch record so no partial batch survives.
+func (d *GormDatabase) CreateMessages(messages []*model.Message, record *model.MessageBatchRecord, buildSnapshot func(created []*model.Message) ([]byte, error)) error {
+	return d.inTransaction(func(tx *gorm.DB) error {
+		if err := tx.Create(messages).Error; err != nil {
+			return err
+		}
+		if record != nil {
+			snapshot, err := buildSnapshot(messages)
+			if err != nil {
+				return err
+			}
+			record.ResponseSnapshot = snapshot
+			if err := tx.Create(record).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// inTransaction runs fn inside a serializable transaction. It is a separate
+// method so tests can inject failures into batch operations.
+func (d *GormDatabase) inTransaction(fn func(tx *gorm.DB) error) error {
+	return d.DB.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelSerializable})
 }
 
 // GetMessagesByUser returns all messages from a user.

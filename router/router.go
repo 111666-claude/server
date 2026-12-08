@@ -208,6 +208,7 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 	})
 
 	g.Group("/").Use(authentication.RequireApplicationOrClient).POST("/message", messageHandler.CreateMessage)
+	g.Group("/").Use(authentication.RequireApplicationOrClient).POST("/message/batch", messageHandler.CreateMessages)
 
 	if conf.MCP.Enabled {
 		mcpHandler := api.NewMCP(&messageHandler, vInfo.Version)

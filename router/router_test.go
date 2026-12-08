@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
@@ -43,7 +45,7 @@ func (s *IntegrationSuite) BeforeTest(string, string) {
 		s.db.GormDatabase,
 		&model.VersionInfo{Version: "1.0.0", BuildDate: "2018-02-20-17:30:47", Commit: "asdasds"},
 		&config.Configuration{
-			Server:           config.Server{MaxBodyBytes: 1024},
+			Server:           config.Server{MaxBodyBytes: 1024, Stream: config.Stream{PingPeriodSeconds: 1}},
 			PassStrength:     5,
 			LocalAuthEnabled: true,
 			OIDC:             config.OIDC{IDPName: "Company XYZ SSO"},
@@ -360,6 +362,140 @@ func (s *IntegrationSuite) TestSendMessage() {
 	assert.Equal(s.T(), "backup done", msg.Title)
 	assert.Equal(s.T(), uint(1), msg.ID)
 	assert.Equal(s.T(), token.ID, msg.ApplicationID)
+}
+
+// createTestApplication registers an application through the API and returns its token.
+func (s *IntegrationSuite) createTestApplication(name string) string {
+	req := s.newRequest("POST", "application", `{"name": "`+name+`"}`)
+	req.SetBasicAuth("admin", "pw")
+	res, err := client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 200, res.StatusCode)
+	application := &model.Application{}
+	assert.Nil(s.T(), json.NewDecoder(res.Body).Decode(application))
+	return application.Token
+}
+
+// dialStream opens a WebSocket connection to the stream endpoint using a client token.
+func (s *IntegrationSuite) dialStream() *websocket.Conn {
+	wsURL := "ws" + strings.TrimPrefix(s.server.URL, "http") + "/stream?token=" + s.clientToken()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	assert.Nil(s.T(), err)
+	return conn
+}
+
+// clientToken creates a client token for the default admin user.
+func (s *IntegrationSuite) clientToken() string {
+	req := s.newRequest("POST", "client", `{"name": "stream-client"}`)
+	req.SetBasicAuth("admin", "pw")
+	res, err := client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 200, res.StatusCode)
+	clientModel := &model.Client{}
+	assert.Nil(s.T(), json.NewDecoder(res.Body).Decode(clientModel))
+	return clientModel.Token
+}
+
+// readStreamMessage reads one message from the websocket with a timeout.
+func readStreamMessage(t *testing.T, conn *websocket.Conn) model.MessageExternal {
+	msg := model.MessageExternal{}
+	assert.Nil(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, payload, err := conn.ReadMessage()
+	assert.Nil(t, err)
+	assert.Nil(t, json.Unmarshal(payload, &msg))
+	return msg
+}
+
+func assertNoStreamMessage(t *testing.T, conn *websocket.Conn) {
+	assert.Nil(t, conn.SetReadDeadline(time.Now().Add(150*time.Millisecond)))
+	_, _, err := conn.ReadMessage()
+	assert.Error(t, err, "expected no stream message")
+}
+
+func (s *IntegrationSuite) TestBatchMessage_streamOrderAndAtomicity() {
+	appToken := s.createTestApplication("batch-alert")
+	conn := s.dialStream()
+	defer conn.Close()
+
+	// A valid three-message batch: all three arrive on the stream in input order.
+	req := s.newRequest("POST", "message/batch", `{
+		"key": "alert-1",
+		"messages": [
+			{"message": "one", "title": "t1"},
+			{"message": "two", "title": "t2"},
+			{"message": "three", "title": "t3"}
+		]
+	}`)
+	req.Header.Add("X-Gotify-Key", appToken)
+	res, err := client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 200, res.StatusCode)
+	batch := &model.MessageBatch{}
+	assert.Nil(s.T(), json.NewDecoder(res.Body).Decode(batch))
+	assert.False(s.T(), batch.Replayed)
+	assert.Len(s.T(), batch.Messages, 3)
+	assert.Equal(s.T(), []uint{1, 2, 3}, []uint{batch.Messages[0].ID, batch.Messages[1].ID, batch.Messages[2].ID})
+
+	first := readStreamMessage(s.T(), conn)
+	second := readStreamMessage(s.T(), conn)
+	third := readStreamMessage(s.T(), conn)
+	assert.Equal(s.T(), "one", first.Message)
+	assert.Equal(s.T(), uint(1), first.ID)
+	assert.Equal(s.T(), "two", second.Message)
+	assert.Equal(s.T(), uint(2), second.ID)
+	assert.Equal(s.T(), "three", third.Message)
+	assert.Equal(s.T(), uint(3), third.ID)
+
+	// A batch whose second message is invalid: HTTP 400, no rows, no stream frame.
+	req = s.newRequest("POST", "message/batch", `{
+		"messages": [
+			{"message": "valid-first"},
+			{"title": "missing message body"},
+			{"message": "valid-third"}
+		]
+	}`)
+	req.Header.Add("X-Gotify-Key", appToken)
+	res, err = client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 400, res.StatusCode)
+	assertNoStreamMessage(s.T(), conn)
+
+	// Retrying the first batch with the same key replays the original IDs and
+	// neither inserts rows nor emits new stream notifications.
+	req = s.newRequest("POST", "message/batch", `{
+		"key": "alert-1",
+		"messages": [
+			{"message": "one", "title": "t1"},
+			{"message": "two", "title": "t2"},
+			{"message": "three", "title": "t3"}
+		]
+	}`)
+	req.Header.Add("X-Gotify-Key", appToken)
+	res, err = client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 200, res.StatusCode)
+	replayed := &model.MessageBatch{}
+	assert.Nil(s.T(), json.NewDecoder(res.Body).Decode(replayed))
+	assert.True(s.T(), replayed.Replayed)
+	assert.Equal(s.T(), []uint{1, 2, 3}, []uint{replayed.Messages[0].ID, replayed.Messages[1].ID, replayed.Messages[2].ID})
+	assertNoStreamMessage(s.T(), conn)
+
+	// The failed batch left no messages behind.
+	req = s.newRequest("GET", "message", "")
+	req.SetBasicAuth("admin", "pw")
+	res, err = client.Do(req)
+	assert.Nil(s.T(), err)
+	stored := &model.PagedMessages{}
+	assert.Nil(s.T(), json.NewDecoder(res.Body).Decode(stored))
+	assert.Len(s.T(), stored.Messages, 3)
+}
+
+func (s *IntegrationSuite) TestBatchMessage_unauthenticated_isRejected() {
+	// The batch endpoint shares the app-or-client auth middleware.
+	req := s.newRequest("POST", "message/batch", `{"messages":[{"message":"m"}]}`)
+	res, err := client.Do(req)
+	assert.Nil(s.T(), err)
+	assert.Equal(s.T(), 401, res.StatusCode)
 }
 
 func (s *IntegrationSuite) TestMaxBodyBytes() {

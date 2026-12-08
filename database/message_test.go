@@ -1,12 +1,14 @@
 package database
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/gotify/server/v3/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func (s *DatabaseSuite) TestMessage() {
@@ -239,4 +241,114 @@ func assertEquals(t *testing.T, left, right *model.Message) {
 	assert.Equal(t, left.Date.Unix(), right.Date.Unix())
 	left.Date = right.Date
 	assert.Equal(t, left, right)
+}
+
+func (s *DatabaseSuite) TestCreateMessagesBatch() {
+	user := &model.User{Name: "batchuser", Pass: []byte{1}}
+	require.NoError(s.T(), s.db.CreateUser(user))
+	app := &model.Application{UserID: user.ID, Token: "A0000000002", Name: "batchapp"}
+	require.NoError(s.T(), s.db.CreateApplication(app))
+
+	messages := []*model.Message{
+		{ApplicationID: app.ID, Message: "first", Title: "t1", Priority: 1, Date: time.Now()},
+		{ApplicationID: app.ID, Message: "second", Title: "t2", Priority: 2, Date: time.Now()},
+		{ApplicationID: app.ID, Message: "third", Title: "t3", Priority: 3, Date: time.Now()},
+	}
+	record := &model.MessageBatchRecord{ApplicationID: app.ID, IdempotencyKey: "run-1"}
+	snapshotCalled := false
+	err := s.db.CreateMessages(messages, record, func(created []*model.Message) ([]byte, error) {
+		snapshotCalled = true
+		assert.Equal(s.T(), messages, created)
+		return []byte(`{"key":"run-1"}`), nil
+	})
+	require.NoError(s.T(), err)
+	assert.True(s.T(), snapshotCalled)
+
+	// IDs are assigned in input order.
+	assert.Equal(s.T(), uint(1), messages[0].ID)
+	assert.Equal(s.T(), uint(2), messages[1].ID)
+	assert.Equal(s.T(), uint(3), messages[2].ID)
+
+	stored, err := s.db.GetMessagesByApplication(app.ID)
+	require.NoError(s.T(), err)
+	assert.Len(s.T(), stored, 3)
+	assert.Equal(s.T(), "third", stored[0].Message)
+	assert.Equal(s.T(), "first", stored[2].Message)
+
+	batchRecord, err := s.db.GetMessageBatch(app.ID, "run-1")
+	require.NoError(s.T(), err)
+	require.NotNil(s.T(), batchRecord)
+	assert.Equal(s.T(), []byte(`{"key":"run-1"}`), batchRecord.ResponseSnapshot)
+
+	missing, err := s.db.GetMessageBatch(app.ID, "unknown")
+	require.NoError(s.T(), err)
+	assert.Nil(s.T(), missing)
+}
+
+func (s *DatabaseSuite) TestCreateMessagesBatch_rollsBackOnFailure() {
+	user := &model.User{Name: "rollbackuser", Pass: []byte{1}}
+	require.NoError(s.T(), s.db.CreateUser(user))
+	app := &model.Application{UserID: user.ID, Token: "A0000000003", Name: "rollbackapp"}
+	require.NoError(s.T(), s.db.CreateApplication(app))
+
+	injected := errors.New("boom")
+	messages := []*model.Message{
+		{ApplicationID: app.ID, Message: "first", Date: time.Now()},
+		{ApplicationID: app.ID, Message: "second", Date: time.Now()},
+	}
+	err := s.db.inTransaction(func(tx *gorm.DB) error {
+		if createErr := tx.Create(messages).Error; createErr != nil {
+			return createErr
+		}
+		assert.NotZero(s.T(), messages[0].ID)
+		return injected
+	})
+	assert.ErrorIs(s.T(), err, injected)
+
+	stored, err := s.db.GetMessagesByApplication(app.ID)
+	require.NoError(s.T(), err)
+	assert.Empty(s.T(), stored)
+
+	// A following successful batch starts from a clean table; rollback must not
+	// have left any visible rows.
+	retry := []*model.Message{{ApplicationID: app.ID, Message: "after-rollback", Date: time.Now()}}
+	require.NoError(s.T(), s.db.CreateMessages(retry, nil, nil))
+	assert.Len(s.T(), retry, 1)
+	assert.NotZero(s.T(), retry[0].ID)
+}
+
+func (s *DatabaseSuite) TestCreateMessagesBatch_duplicateKeyIsRejected() {
+	user := &model.User{Name: "dupeuser", Pass: []byte{1}}
+	require.NoError(s.T(), s.db.CreateUser(user))
+	app := &model.Application{UserID: user.ID, Token: "A0000000004", Name: "dupeapp"}
+	require.NoError(s.T(), s.db.CreateApplication(app))
+	otherApp := &model.Application{UserID: user.ID, Token: "A0000000005", Name: "otherapp"}
+	require.NoError(s.T(), s.db.CreateApplication(otherApp))
+
+	first := []*model.Message{{ApplicationID: app.ID, Message: "one", Date: time.Now()}}
+	require.NoError(s.T(), s.db.CreateMessages(first,
+		&model.MessageBatchRecord{ApplicationID: app.ID, IdempotencyKey: "same-key"},
+		func(created []*model.Message) ([]byte, error) { return []byte("{}"), nil }))
+
+	// The same key for the same application collides and rolls everything back.
+	conflictingMessages := []*model.Message{{ApplicationID: app.ID, Message: "two", Date: time.Now()}}
+	err := s.db.CreateMessages(conflictingMessages,
+		&model.MessageBatchRecord{ApplicationID: app.ID, IdempotencyKey: "same-key"},
+		func(created []*model.Message) ([]byte, error) { return []byte("{}"), nil })
+	assert.ErrorIs(s.T(), err, gorm.ErrDuplicatedKey)
+
+	stored, err := s.db.GetMessagesByApplication(app.ID)
+	require.NoError(s.T(), err)
+	assert.Len(s.T(), stored, 1)
+	assert.Equal(s.T(), "one", stored[0].Message)
+
+	// The key is scoped per application, so another app may reuse it.
+	otherMessages := []*model.Message{{ApplicationID: otherApp.ID, Message: "three", Date: time.Now()}}
+	err = s.db.CreateMessages(otherMessages,
+		&model.MessageBatchRecord{ApplicationID: otherApp.ID, IdempotencyKey: "same-key"},
+		func(created []*model.Message) ([]byte, error) { return []byte("{}"), nil })
+	assert.NoError(s.T(), err)
+	otherStored, err := s.db.GetMessagesByApplication(otherApp.ID)
+	require.NoError(s.T(), err)
+	assert.Len(s.T(), otherStored, 1)
 }

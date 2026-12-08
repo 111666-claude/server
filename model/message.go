@@ -65,6 +65,54 @@ type MessageExternal struct {
 	Date time.Time `json:"date"`
 }
 
+// CreateMessagesBatch Model
+//
+// The CreateMessagesBatch holds a capped list of messages which are created
+// atomically for a single application.
+//
+// swagger:model CreateMessagesBatch
+type CreateMessagesBatch struct {
+	// An optional idempotency key. When a batch with the same key is sent again
+	// for the same application, the original result is returned without creating
+	// duplicate messages or stream notifications.
+	//
+	// example: alert-run-42
+	Key string `form:"key" query:"key" json:"key,omitempty" binding:"max=180"`
+	// The messages to create. They are stored in one transaction and pushed to
+	// the stream in the given order. At least 1 and at most 100 messages are
+	// allowed.
+	//
+	// required: true
+	// minItems: 1
+	// maxItems: 100
+	Messages []CreateMessage `form:"messages" query:"messages" json:"messages" binding:"required,min=1,max=100,dive"`
+}
+
+// MessageBatch Model
+//
+// The MessageBatch is the result of an atomic batch message creation.
+//
+// swagger:model MessageBatch
+type MessageBatch struct {
+	// The idempotency key of the batch. Empty when no key was provided.
+	//
+	// read only: true
+	// example: alert-run-42
+	Key string `json:"key,omitempty"`
+	// Whether the result was replayed from an earlier request with the same
+	// idempotency key.
+	//
+	// read only: true
+	// required: true
+	// example: false
+	Replayed bool `json:"replayed"`
+	// The created messages, in the order of the request.
+	//
+	// read only: true
+	// required: true
+	Messages []*MessageExternal `json:"messages"`
+}
+
 // CreateMessage Model
 //
 // The CreateMessage holds information about a message that will be sent.

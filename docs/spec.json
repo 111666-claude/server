@@ -1637,6 +1637,82 @@
         }
       }
     },
+    "/message/batch": {
+      "post": {
+        "security": [
+          {
+            "appTokenAuthorizationHeader": []
+          },
+          {
+            "appTokenHeader": []
+          },
+          {
+            "appTokenQuery": []
+          },
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "description": "The whole batch is rejected when one of the messages is invalid or the\ndatabase commit fails, so either every message is stored and pushed or none\nof them is. When authenticating with a client token or basic auth, every\nmessage must reference the same \"appid\" owned by the authenticated user.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "message"
+        ],
+        "summary": "Create multiple messages atomically.",
+        "operationId": "createMessages",
+        "parameters": [
+          {
+            "description": "the messages to add",
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CreateMessagesBatch"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ok",
+            "schema": {
+              "$ref": "#/definitions/MessageBatch"
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      }
+    },
     "/message/{id}": {
       "delete": {
         "security": [
@@ -2803,6 +2879,33 @@
       },
       "x-go-package": "github.com/gotify/server/v3/model"
     },
+    "CreateMessagesBatch": {
+      "description": "The CreateMessagesBatch holds a capped list of messages which are created\natomically for a single application.",
+      "type": "object",
+      "title": "CreateMessagesBatch Model",
+      "required": [
+        "messages"
+      ],
+      "properties": {
+        "key": {
+          "description": "An optional idempotency key. When a batch with the same key is sent again\nfor the same application, the original result is returned without creating\nduplicate messages or stream notifications.",
+          "type": "string",
+          "x-go-name": "Key",
+          "example": "alert-run-42"
+        },
+        "messages": {
+          "description": "The messages to create. They are stored in one transaction and pushed to\nthe stream in the given order. At least 1 and at most 100 messages are\nallowed.",
+          "type": "array",
+          "maxItems": 100,
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/CreateMessage"
+          },
+          "x-go-name": "Messages"
+        }
+      },
+      "x-go-package": "github.com/gotify/server/v3/model"
+    },
     "CreateUserExternal": {
       "description": "Used for user creation.",
       "type": "object",
@@ -3085,6 +3188,41 @@
         }
       },
       "x-go-name": "MessageExternal",
+      "x-go-package": "github.com/gotify/server/v3/model"
+    },
+    "MessageBatch": {
+      "description": "The MessageBatch is the result of an atomic batch message creation.",
+      "type": "object",
+      "title": "MessageBatch Model",
+      "required": [
+        "replayed",
+        "messages"
+      ],
+      "properties": {
+        "key": {
+          "description": "The idempotency key of the batch. Empty when no key was provided.",
+          "type": "string",
+          "x-go-name": "Key",
+          "readOnly": true,
+          "example": "alert-run-42"
+        },
+        "messages": {
+          "description": "The created messages, in the order of the request.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Message"
+          },
+          "x-go-name": "Messages",
+          "readOnly": true
+        },
+        "replayed": {
+          "description": "Whether the result was replayed from an earlier request with the same\nidempotency key.",
+          "type": "boolean",
+          "x-go-name": "Replayed",
+          "readOnly": true,
+          "example": false
+        }
+      },
       "x-go-package": "github.com/gotify/server/v3/model"
     },
     "OIDCExternalAuthorizeRequest": {

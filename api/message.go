@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin/binding"
 	"github.com/gotify/server/v3/auth"
 	"github.com/gotify/server/v3/model"
+	"gorm.io/gorm"
 )
 
 // The MessageDatabase interface for encapsulating database access.
@@ -24,7 +25,12 @@ type MessageDatabase interface {
 	DeleteMessagesByUser(userID uint) error
 	DeleteMessagesByApplication(applicationID uint) error
 	CreateMessage(message *model.Message) error
+	CreateMessages(messages []*model.Message, record *model.MessageBatchRecord, buildSnapshot func(created []*model.Message) ([]byte, error)) error
+	GetMessageBatch(applicationID uint, key string) (*model.MessageBatchRecord, error)
 }
+
+// MaxBatchMessages is the upper limit of messages accepted by a single batch request.
+const MaxBatchMessages = 100
 
 var timeNow = time.Now
 
@@ -407,6 +413,181 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 	}
 	a.Notifier.Notify(app.UserID, toExternalMessage(msgInternal))
 	return toExternalMessage(msgInternal), nil
+}
+
+// CreateMessages creates up to MaxBatchMessages messages atomically for the
+// authenticated application. All messages are validated first, then stored in
+// one database transaction and finally pushed to the stream in request order.
+// swagger:operation POST /message/batch message createMessages
+//
+// Create multiple messages atomically.
+//
+// The whole batch is rejected when one of the messages is invalid or the
+// database commit fails, so either every message is stored and pushed or none
+// of them is. When authenticating with a client token or basic auth, every
+// message must reference the same "appid" owned by the authenticated user.
+//
+//	---
+//	consumes: [application/json]
+//	produces: [application/json]
+//	security: [appTokenAuthorizationHeader: [], appTokenHeader: [], appTokenQuery: [], clientTokenAuthorizationHeader: [], clientTokenHeader: [], clientTokenQuery: [], basicAuth: []]
+//	parameters:
+//	- name: body
+//	  in: body
+//	  description: the messages to add
+//	  required: true
+//	  schema:
+//	    $ref: "#/definitions/CreateMessagesBatch"
+//	responses:
+//	  200:
+//	    description: Ok
+//	    schema:
+//	      $ref: "#/definitions/MessageBatch"
+//	  400:
+//	    description: Bad Request
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  401:
+//	    description: Unauthorized
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  403:
+//	    description: Forbidden
+//	    schema:
+//	        $ref: "#/definitions/Error"
+func (a *MessageAPI) CreateMessages(ctx *gin.Context) {
+	batch := model.CreateMessagesBatch{}
+	if err := ctx.Bind(&batch); err != nil {
+		return
+	}
+
+	app, ok := resolveBatchApplication(ctx, a.DB, &batch)
+	if !ok {
+		return
+	}
+
+	if batch.Key != "" {
+		record, err := a.DB.GetMessageBatch(app.ID, batch.Key)
+		if success := successOrAbort(ctx, 500, err); !success {
+			return
+		}
+		if record != nil {
+			replayed := &model.MessageBatch{}
+			if err := json.Unmarshal(record.ResponseSnapshot, replayed); err != nil {
+				ctx.AbortWithError(500, err)
+				return
+			}
+			replayed.Replayed = true
+			ctx.JSON(200, replayed)
+			return
+		}
+	}
+
+	// Validate and prepare every message before touching the database, so an
+	// invalid entry rejects the whole batch without leaving partial data.
+	internalMessages := make([]*model.Message, len(batch.Messages))
+	for i := range batch.Messages {
+		prepared, err := prepareMessage(app, &batch.Messages[i])
+		if err != nil {
+			ctx.AbortWithError(400, err)
+			return
+		}
+		internalMessages[i] = prepared
+	}
+
+	var record *model.MessageBatchRecord
+	if batch.Key != "" {
+		record = &model.MessageBatchRecord{ApplicationID: app.ID, IdempotencyKey: batch.Key}
+	}
+	buildSnapshot := func(created []*model.Message) ([]byte, error) {
+		return json.Marshal(&model.MessageBatch{Key: batch.Key, Messages: toExternalMessages(created)})
+	}
+	if err := a.DB.CreateMessages(internalMessages, record, buildSnapshot); err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			// A concurrent request committed the same idempotency key first:
+			// replay its result instead of creating duplicate messages.
+			existing, lookupErr := a.DB.GetMessageBatch(app.ID, batch.Key)
+			if success := successOrAbort(ctx, 500, lookupErr); !success {
+				return
+			}
+			if existing == nil {
+				ctx.AbortWithError(500, err)
+				return
+			}
+			replayed := &model.MessageBatch{}
+			if unmarshalErr := json.Unmarshal(existing.ResponseSnapshot, replayed); unmarshalErr != nil {
+				ctx.AbortWithError(500, unmarshalErr)
+				return
+			}
+			replayed.Replayed = true
+			ctx.JSON(200, replayed)
+			return
+		}
+		ctx.AbortWithError(500, err)
+		return
+	}
+
+	// The transaction committed successfully; only now push to the stream,
+	// keeping the notification order identical to the request order.
+	externalMessages := toExternalMessages(internalMessages)
+	for _, msg := range externalMessages {
+		a.Notifier.Notify(app.UserID, msg)
+	}
+	ctx.JSON(200, &model.MessageBatch{Key: batch.Key, Messages: externalMessages})
+}
+
+// resolveBatchApplication determines the target application of a batch and
+// verifies that every message addresses the same application.
+func resolveBatchApplication(ctx *gin.Context, db MessageDatabase, batch *model.CreateMessagesBatch) (*model.Application, bool) {
+	app := auth.GetApplication(ctx)
+	if app != nil {
+		for i := range batch.Messages {
+			batch.Messages[i].ApplicationID = app.ID
+		}
+		return app, true
+	}
+
+	appID := batch.Messages[0].ApplicationID
+	if appID == 0 {
+		ctx.AbortWithError(400, errors.New("appid is required when not authenticating with an application token"))
+		return nil, false
+	}
+	for _, msg := range batch.Messages {
+		if msg.ApplicationID != appID {
+			ctx.AbortWithError(400, errors.New("all messages of a batch must use the same appid"))
+			return nil, false
+		}
+	}
+	fetchedApp, err := db.GetApplicationByID(appID)
+	if success := successOrAbort(ctx, 500, err); !success {
+		return nil, false
+	}
+	if fetchedApp == nil || fetchedApp.UserID != auth.GetUserID(ctx) {
+		ctx.AbortWithError(400, errors.New("appid not found"))
+		return nil, false
+	}
+	return fetchedApp, true
+}
+
+// prepareMessage applies the application defaults to a message and converts it
+// to the internal representation. It fails when the extras cannot be encoded.
+func prepareMessage(app *model.Application, message *model.CreateMessage) (*model.Message, error) {
+	message.ApplicationID = app.ID
+	if strings.TrimSpace(message.Title) == "" {
+		message.Title = app.Name
+	}
+	if message.Priority == nil {
+		message.Priority = &app.DefaultPriority
+	}
+	internal := toInternalMessage(message)
+	if message.Extras != nil {
+		extras, err := json.Marshal(message.Extras)
+		if err != nil {
+			return nil, err
+		}
+		internal.Extras = extras
+	}
+	return internal, nil
 }
 
 func toInternalMessage(msg *model.CreateMessage) *model.Message {
