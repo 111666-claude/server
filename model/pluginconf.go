@@ -13,6 +13,14 @@ type PluginConf struct {
 	CreatedAt     time.Time
 	Config        []byte
 	Storage       []byte
+
+	// Circuit breaker state for inbound message delivery. These fields are
+	// only written by the plugin manager. A non-closed state survives a
+	// restart: on the next startup the plugin starts suspended instead of
+	// being optimistically treated as healthy.
+	CircuitState     string `gorm:"not null;default:''"`
+	CircuitOpenedAt  time.Time
+	CircuitLastError string `gorm:"type:text"`
 }
 
 // PluginConfExternal Model
@@ -75,4 +83,57 @@ type PluginConfExternal struct {
 	// example: ["webhook","display"]
 	// required: true
 	Capabilities []string `json:"capabilities"`
+}
+
+// PluginCircuitStatus is the observable failure-isolation state of one plugin.
+//
+// swagger:model PluginCircuitStatus
+type PluginCircuitStatus struct {
+	// The plugin id.
+	//
+	// read only: true
+	// required: true
+	// example: 25
+	PluginID uint `json:"pluginId"`
+	// The circuit state: closed (healthy), open (suspended after repeated
+	// failures) or half-open (one probe request is being tried).
+	//
+	// read only: true
+	// required: true
+	// example: open
+	State string `json:"state"`
+	// Consecutive failures counted since the last success.
+	//
+	// read only: true
+	// required: true
+	// example: 3
+	ConsecutiveFailures int `json:"consecutiveFailures"`
+	// Error message of the last failed plugin invocation.
+	//
+	// read only: true
+	// example: context deadline exceeded
+	LastError string `json:"lastError,omitempty"`
+	// When the circuit was opened.
+	//
+	// read only: true
+	OpenedAt time.Time `json:"openedAt,omitempty"`
+	// When the next probe request is scheduled.
+	//
+	// read only: true
+	ProbeScheduledAt time.Time `json:"probeScheduledAt,omitempty"`
+	// Total invocations attempted since startup.
+	//
+	// read only: true
+	// required: true
+	TotalCalls int64 `json:"totalCalls"`
+	// Total failed invocations since startup.
+	//
+	// read only: true
+	// required: true
+	TotalFailures int64 `json:"totalFailures"`
+	// Total invocations skipped while the circuit was open.
+	//
+	// read only: true
+	// required: true
+	TotalSkipped int64 `json:"totalSkipped"`
 }

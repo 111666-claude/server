@@ -1766,6 +1766,182 @@
         }
       }
     },
+    "/plugin/circuits": {
+      "get": {
+        "security": [
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "plugin"
+        ],
+        "summary": "Return the failure-isolation (circuit breaker) status of all plugin instances.",
+        "operationId": "getPluginCircuitStatuses",
+        "responses": {
+          "200": {
+            "description": "Ok",
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PluginCircuitStatus"
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      }
+    },
+    "/plugin/{id}/circuit": {
+      "get": {
+        "security": [
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "plugin"
+        ],
+        "summary": "Return the failure-isolation (circuit breaker) status of a single plugin instance.",
+        "operationId": "getPluginCircuitStatus",
+        "parameters": [
+          {
+            "type": "integer",
+            "format": "int64",
+            "description": "the plugin id",
+            "name": "id",
+            "in": "path",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ok",
+            "schema": {
+              "$ref": "#/definitions/PluginCircuitStatus"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      }
+    },
+    "/plugin/{id}/circuit/reset": {
+      "post": {
+        "security": [
+          {
+            "clientTokenAuthorizationHeader": []
+          },
+          {
+            "clientTokenHeader": []
+          },
+          {
+            "clientTokenQuery": []
+          },
+          {
+            "basicAuth": []
+          }
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "plugin"
+        ],
+        "summary": "Manually retry a suspended plugin by closing its circuit breaker.",
+        "operationId": "resetPluginCircuit",
+        "parameters": [
+          {
+            "type": "integer",
+            "format": "int64",
+            "description": "the plugin id",
+            "name": "id",
+            "in": "path",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ok"
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        }
+      }
+    },
     "/plugin/{id}/config": {
       "get": {
         "security": [
@@ -3355,6 +3531,87 @@
         }
       },
       "x-go-name": "PluginConfExternal",
+      "x-go-package": "github.com/gotify/server/v3/model"
+    },
+    "PluginCircuitStatus": {
+      "description": "PluginCircuitStatus is the observable failure-isolation state of one plugin.",
+      "type": "object",
+      "title": "PluginCircuitStatus",
+      "required": [
+        "pluginId",
+        "state",
+        "consecutiveFailures",
+        "totalCalls",
+        "totalFailures",
+        "totalSkipped"
+      ],
+      "properties": {
+        "consecutiveFailures": {
+          "description": "Consecutive failures counted since the last success.",
+          "type": "integer",
+          "x-go-name": "ConsecutiveFailures",
+          "readOnly": true,
+          "example": 3
+        },
+        "lastError": {
+          "description": "Error message of the last failed plugin invocation.",
+          "type": "string",
+          "x-go-name": "LastError",
+          "readOnly": true,
+          "example": "context deadline exceeded"
+        },
+        "openedAt": {
+          "description": "When the circuit was opened.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "OpenedAt",
+          "readOnly": true
+        },
+        "pluginId": {
+          "description": "The plugin id.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "PluginID",
+          "readOnly": true,
+          "example": 25
+        },
+        "probeScheduledAt": {
+          "description": "When the next probe request is scheduled.",
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ProbeScheduledAt",
+          "readOnly": true
+        },
+        "state": {
+          "description": "The circuit state: closed (healthy), open (suspended after repeated failures) or half-open (one probe request is being tried).",
+          "type": "string",
+          "x-go-name": "State",
+          "readOnly": true,
+          "example": "open"
+        },
+        "totalCalls": {
+          "description": "Total invocations attempted since startup.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "TotalCalls",
+          "readOnly": true
+        },
+        "totalFailures": {
+          "description": "Total failed invocations since startup.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "TotalFailures",
+          "readOnly": true
+        },
+        "totalSkipped": {
+          "description": "Total invocations skipped while the circuit was open.",
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "TotalSkipped",
+          "readOnly": true
+        }
+      },
+      "x-go-name": "PluginCircuitStatus",
       "x-go-package": "github.com/gotify/server/v3/model"
     },
     "RegenerateTokenResponse": {

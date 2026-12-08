@@ -97,7 +97,11 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		LocalAuthEnabled: conf.LocalAuthEnabled,
 		CrossOrigin:      http.NewCrossOriginProtection(),
 	}
-	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db}
+	pluginManager, err := plugin.NewManager(db, conf.PluginsDir, g.Group("/plugin/:id/custom/"), streamHandler)
+	if err != nil {
+		panic(err)
+	}
+	messageHandler := api.MessageAPI{Notifier: streamHandler, DB: db, PluginNotifier: pluginManager}
 	healthHandler := api.HealthAPI{DB: db}
 	clientHandler := api.ClientAPI{
 		DB:            db,
@@ -112,10 +116,6 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 	userChangeNotifier := new(api.UserChangeNotifier)
 	userHandler := api.UserAPI{DB: db, PasswordStrength: conf.PassStrength, UserChangeNotifier: userChangeNotifier, Registration: conf.Registration}
 
-	pluginManager, err := plugin.NewManager(db, conf.PluginsDir, g.Group("/plugin/:id/custom/"), streamHandler)
-	if err != nil {
-		panic(err)
-	}
 	pluginHandler := api.PluginAPI{
 		Manager:  pluginManager,
 		Notifier: streamHandler,
@@ -268,6 +268,16 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		authAdmin.DELETE("/:id", userHandler.DeleteUserByID)
 		authAdmin.GET("/:id", userHandler.GetUserByID)
 		authAdmin.POST("/:id", userHandler.UpdateUserByID)
+	}
+
+	pluginAdmin := g.Group("/plugin")
+	{
+		pluginAdmin.Use(authentication.RequireAdmin)
+		// Plugin failure isolation: observe circuit breaker state and
+		// manually retry a suspended plugin.
+		pluginAdmin.GET("/circuits", pluginHandler.GetCircuitStatuses)
+		pluginAdmin.GET("/:id/circuit", pluginHandler.GetCircuitStatus)
+		pluginAdmin.POST("/:id/circuit/reset", pluginHandler.ResetPluginCircuit)
 	}
 	return g, streamHandler.Close
 }

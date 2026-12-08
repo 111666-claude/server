@@ -408,6 +408,121 @@ func isPluginOwner(ctx *gin.Context, conf *model.PluginConf) bool {
 	return conf.UserID == auth.GetUserID(ctx)
 }
 
+// GetCircuitStatuses returns the circuit breaker status of every plugin.
+// swagger:operation GET /plugin/circuits plugin getPluginCircuitStatuses
+//
+// Return the failure-isolation (circuit breaker) status of all plugin instances.
+//
+//	---
+//	produces: [application/json]
+//	security: [clientTokenAuthorizationHeader: [], clientTokenHeader: [], clientTokenQuery: [], basicAuth: []]
+//	responses:
+//	  200:
+//	    description: Ok
+//	    schema:
+//	      type: array
+//	      items:
+//	        $ref: "#/definitions/PluginCircuitStatus"
+//	  401:
+//	    description: Unauthorized
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  403:
+//	    description: Forbidden
+//	    schema:
+//	        $ref: "#/definitions/Error"
+func (c *PluginAPI) GetCircuitStatuses(ctx *gin.Context) {
+	ctx.JSON(200, c.Manager.AllCircuitStatuses())
+}
+
+// GetCircuitStatus returns the circuit breaker status of one plugin.
+// swagger:operation GET /plugin/{id}/circuit plugin getPluginCircuitStatus
+//
+// Return the failure-isolation (circuit breaker) status of a single plugin instance.
+//
+//	---
+//	produces: [application/json]
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: the plugin id
+//	  required: true
+//	  type: integer
+//	  format: int64
+//	security: [clientTokenAuthorizationHeader: [], clientTokenHeader: [], clientTokenQuery: [], basicAuth: []]
+//	responses:
+//	  200:
+//	    description: Ok
+//	    schema:
+//	      $ref: "#/definitions/PluginCircuitStatus"
+//	  401:
+//	    description: Unauthorized
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  403:
+//	    description: Forbidden
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  404:
+//	    description: Not Found
+//	    schema:
+//	        $ref: "#/definitions/Error"
+func (c *PluginAPI) GetCircuitStatus(ctx *gin.Context) {
+	withID(ctx, "id", func(id uint) {
+		status, err := c.Manager.CircuitStatus(id)
+		if err != nil {
+			ctx.AbortWithError(404, errors.New("plugin instance not found"))
+			return
+		}
+		ctx.JSON(200, status)
+	})
+}
+
+// ResetPluginCircuit manually closes a plugin's circuit so the next message
+// is delivered immediately instead of waiting for the cooldown.
+// swagger:operation POST /plugin/{id}/circuit/reset plugin resetPluginCircuit
+//
+// Manually retry a suspended plugin by closing its circuit breaker.
+//
+//	---
+//	produces: [application/json]
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: the plugin id
+//	  required: true
+//	  type: integer
+//	  format: int64
+//	security: [clientTokenAuthorizationHeader: [], clientTokenHeader: [], clientTokenQuery: [], basicAuth: []]
+//	responses:
+//	  200:
+//	    description: Ok
+//	  401:
+//	    description: Unauthorized
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  403:
+//	    description: Forbidden
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  404:
+//	    description: Not Found
+//	    schema:
+//	        $ref: "#/definitions/Error"
+//	  500:
+//	    description: Internal Server Error
+//	    schema:
+//	        $ref: "#/definitions/Error"
+func (c *PluginAPI) ResetPluginCircuit(ctx *gin.Context) {
+	withID(ctx, "id", func(id uint) {
+		if err := c.Manager.ResetCircuit(id); err != nil {
+			ctx.AbortWithError(404, errors.New("plugin instance not found"))
+			return
+		}
+		ctx.Status(200)
+	})
+}
+
 func supportOrAbort(ctx *gin.Context, instance compat.PluginInstance, module compat.Capability) (aborted bool) {
 	if compat.HasSupport(instance, module) {
 		return false

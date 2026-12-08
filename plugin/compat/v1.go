@@ -121,6 +121,12 @@ func (c *PluginV1Instance) SetStorageHandler(handler StorageHandler) {
 	}
 }
 
+// ReceiveMessage is not part of the v1 plugin API, so v1 plugins never
+// advertise the MessageReceiver capability and this method is never called.
+func (c *PluginV1Instance) ReceiveMessage(_ Message) error {
+	return nil
+}
+
 // Supports returns a slice of capabilities the plugin instance provides.
 func (c *PluginV1Instance) Supports() Capabilities {
 	modules := Capabilities{}

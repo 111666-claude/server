@@ -21,6 +21,11 @@ const (
 	Webhooker = Capability("webhooker")
 	// Displayer displays instructions.
 	Displayer = Capability("displayer")
+	// MessageReceiver receives notifications about messages created by applications.
+	// Unlike Messenger, which lets a plugin send messages into Gotify, a
+	// MessageReceiver is invoked by the server on every incoming application
+	// message of its owner.
+	MessageReceiver = Capability("message_receiver")
 )
 
 // PluginInstance is an encapsulation layer of plugin instances of different backends.
@@ -44,6 +49,13 @@ type PluginInstance interface {
 
 	// SetStorageHandler see Storager#SetStorageHandler.
 	SetStorageHandler(handler StorageHandler)
+
+	// ReceiveMessage is invoked with every message an application of the
+	// plugin owner creates. Implementations must return quickly; the server
+	// bounds the call with a timeout and isolates repeated failures via a
+	// per-instance circuit breaker. Only instances advertising the
+	// MessageReceiver capability are called.
+	ReceiveMessage(msg Message) error
 
 	// Returns the supported modules, f.ex. storager
 	Supports() Capabilities

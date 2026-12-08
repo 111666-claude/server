@@ -33,10 +33,18 @@ type Notifier interface {
 	Notify(userID uint, message *model.MessageExternal)
 }
 
+// PluginMessageNotifier fans an incoming message out to the user's plugins.
+// Failures inside a plugin are isolated by the plugin manager, so delivery is
+// best-effort and never affects storage or client notifications.
+type PluginMessageNotifier interface {
+	NotifyApplicationMessages(userID uint, message *model.MessageExternal)
+}
+
 // The MessageAPI provides handlers for managing messages.
 type MessageAPI struct {
-	DB       MessageDatabase
-	Notifier Notifier
+	DB             MessageDatabase
+	Notifier       Notifier
+	PluginNotifier PluginMessageNotifier
 }
 
 type pagingParams struct {
@@ -405,8 +413,15 @@ func (a *MessageAPI) createMessage(app *model.Application, message *model.Create
 	if err := a.DB.CreateMessage(msgInternal); err != nil {
 		return nil, err
 	}
-	a.Notifier.Notify(app.UserID, toExternalMessage(msgInternal))
-	return toExternalMessage(msgInternal), nil
+	external := toExternalMessage(msgInternal)
+	a.Notifier.Notify(app.UserID, external)
+	// Plugin delivery happens after storage and client push and is fully
+	// decoupled: a broken plugin can neither fail the HTTP request nor delay
+	// connected clients.
+	if a.PluginNotifier != nil {
+		a.PluginNotifier.NotifyApplicationMessages(app.UserID, external)
+	}
+	return external, nil
 }
 
 func toInternalMessage(msg *model.CreateMessage) *model.Message {
